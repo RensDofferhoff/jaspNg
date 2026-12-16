@@ -1,0 +1,27 @@
+Package: jaspNg
+Type: Package
+Title: NEO JASP Next-Generation R Analysis SDK and Worker
+Version: 0.1.0
+Authors@R: person("JASP", "Team", email = "info@jasp-stats.org", role = c("aut", "cre"))
+Description: Next-generation R analysis SDK, implicit-DAG content-addressed step cache
+    with Salsa-style dependency tracking, typed options, declarative neo-v2 results,
+    multi-dataset Arrow views, cooperative cancellation, NNG worker runtime, and
+    RStudio/Positron interactive developer attach for NEO JASP.
+License: GPL (>= 2)
+Encoding: UTF-8
+Imports:
+    arrow,
+    jsonlite,
+    nanonext,
+    qs2,
+    stats,
+    tools,
+    utils
+Suggests:
+    jaspGraphsNg,
+    pkgload,
+    testthat,
+    tibble,
+    yyjsonr
+Config/testthat/edition: 3
+URL: https://github.com/RensDofferhoff/jaspNg

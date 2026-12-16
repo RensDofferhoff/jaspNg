@@ -1,0 +1,862 @@
+# Zero-copy Arrow dataset handles with enforced column projection, O(1) BLAKE3 fingerprinting,
+# av2/ds2/Feather support, and schema-gated D11 token decoding.
+
+.VIEW_CAST_SUFFIXES <- c("_scale", "_nominal", "_ordinal")
+.TOKEN_PREFIX <- "jasp_enc_hex_"
+.VIEW_FORMAT_VERSION <- "av2"
+.DATASET_FORMAT_VERSION <- "ds2"
+
+.RESULT_STRUCTURAL_KEYS <- c(
+  "id", "key", "col", "field", "dataRef", "rowsRef", "asset", "recipeKey",
+  "schemaVersion", "type", "kind", "status", "stepId", "metric", "url",
+  "outputKey", "targetDatasetId", "output_key", "dataset_id", "token"
+)
+
+#' Stateless D11 hex decoder for `jasp_enc_hex_<hex>` or `jasp_enc_hex_<hex>_<type>`.
+#' @export
+decode_jasp_token <- function(value) {
+  if (!is.character(value) || length(value) != 1L || is.na(value) || !startsWith(value, .TOKEN_PREFIX)) {
+    return(NULL)
+  }
+  rest <- substring(value, nchar(.TOKEN_PREFIX) + 1L)
+  for (suf in .VIEW_CAST_SUFFIXES) {
+    if (endsWith(rest, suf)) {
+      rest <- substr(rest, 1L, nchar(rest) - nchar(suf))
+      break
+    }
+  }
+  if (!nzchar(rest) || (nchar(rest) %% 2L) != 0L || !grepl("^[0-9a-f]+$", rest)) {
+    return(NULL)
+  }
+  idx <- seq.int(1L, nchar(rest), by = 2L)
+  bytes <- as.raw(strtoi(substring(rest, idx, idx + 1L), base = 16L))
+  out <- rawToChar(bytes)
+  Encoding(out) <- "UTF-8"
+  out
+}
+
+.escape_regex <- function(x) {
+  gsub("([.\\^$|()*+?{\\[\\]\\\\])", "\\\\\\1", x, perl = TRUE)
+}
+
+.compile_token_regex <- function(token_to_display) {
+  if (length(token_to_display) == 0L) return(NULL)
+  keys <- names(token_to_display)
+  keys <- keys[order(nchar(keys), decreasing = TRUE)]
+  parts <- vapply(keys, function(k) {
+    esc <- .escape_regex(k)
+    if (any(endsWith(k, .VIEW_CAST_SUFFIXES))) {
+      esc
+    } else {
+      paste0(esc, "(?![0-9a-f])")
+    }
+  }, character(1L), USE.NAMES = FALSE)
+  paste0("(?<![A-Za-z0-9_])(?:", paste(parts, collapse = "|"), ")")
+}
+
+.decode_text_with_map <- function(text, token_map, pattern = NULL) {
+  if (!is.character(text) || length(text) == 0L || length(token_map) == 0L) {
+    return(text)
+  }
+  if (length(text) == 1L) {
+    if (is.na(text) || !grepl(.TOKEN_PREFIX, text, fixed = TRUE)) return(text)
+    exact <- token_map[[text]]
+    if (!is.null(exact)) return(exact)
+    pat <- pattern %||% .compile_token_regex(token_map)
+    if (is.null(pat)) return(text)
+    m <- gregexpr(pat, text, perl = TRUE)[[1L]]
+    if (length(m) == 1L && m[1L] == -1L) return(text)
+    lens <- attr(m, "match.length")
+    matches <- regmatches(text, list(m))[[1L]]
+    repls <- vapply(matches, function(tok) token_map[[tok]] %||% tok, character(1L), USE.NAMES = FALSE)
+    # Single-pass manual splice so replacements are never re-scanned.
+    out <- character(2L * length(m) + 1L)
+    pos <- 1L
+    k <- 1L
+    for (i in seq_along(m)) {
+      start_i <- m[i]
+      if (start_i > pos) {
+        out[k] <- substr(text, pos, start_i - 1L)
+        k <- k + 1L
+      }
+      out[k] <- repls[i]
+      k <- k + 1L
+      pos <- start_i + lens[i]
+    }
+    if (pos <= nchar(text)) {
+      out[k] <- substr(text, pos, nchar(text))
+    }
+    return(paste0(out, collapse = ""))
+  }
+  has_tok <- !is.na(text) & grepl(.TOKEN_PREFIX, text, fixed = TRUE)
+  if (!any(has_tok)) return(text)
+  pat <- pattern %||% .compile_token_regex(token_map)
+  out <- text
+  out[has_tok] <- vapply(text[has_tok], function(s) .decode_text_with_map(s, token_map, pat), character(1L), USE.NAMES = FALSE)
+  out
+}
+
+.decode_tree_with_map <- function(obj, token_map, skip_keys = .RESULT_STRUCTURAL_KEYS, pattern = NULL) {
+  if (length(token_map) == 0L || is.null(obj)) return(obj)
+  pat <- pattern %||% .compile_token_regex(token_map)
+
+  walk <- function(val) {
+    if (is.null(val)) return(val)
+    if (is.character(val)) {
+      attrs <- attributes(val)
+      res <- .decode_text_with_map(val, token_map, pat)
+      if (!is.null(attrs)) attributes(res) <- attrs
+      return(res)
+    }
+    if (is.list(val)) {
+      nms <- names(val)
+      for (i in seq_along(val)) {
+        k <- if (!is.null(nms)) nms[i] else ""
+        if (nzchar(k) && k %in% skip_keys) next
+        item <- val[[i]]
+        if (is.null(item) || is.numeric(item) || is.logical(item)) next
+        val[[i]] <- walk(item)
+      }
+      return(val)
+    }
+    val
+  }
+  walk(obj)
+}
+
+.hash_arrow_column_fallback <- function(chunked_arr, field) {
+  chunks <- list(
+    charToRaw(field$name), as.raw(0L),
+    charToRaw(field$type$ToString()), as.raw(0L)
+  )
+  meta <- field$metadata
+  if (!is.null(meta) && length(meta) > 0L) {
+    for (k in sort(names(meta))) {
+      chunks[[length(chunks) + 1L]] <- charToRaw(k)
+      chunks[[length(chunks) + 1L]] <- charToRaw("=")
+      chunks[[length(chunks) + 1L]] <- charToRaw(as.character(meta[[k]]))
+      chunks[[length(chunks) + 1L]] <- as.raw(0L)
+    }
+  }
+  # Hash serialized uncompressed Arrow IPC bytes of the single-column table for deterministic fallback.
+  tbl_one <- arrow::arrow_table(col = chunked_arr)
+  sink <- arrow::BufferOutputStream$create()
+  writer <- arrow::RecordBatchFileWriter$create(sink, tbl_one$schema)
+  writer$write_table(tbl_one)
+  writer$close()
+  chunks[[length(chunks) + 1L]] <- as.raw(sink$finish()$data())
+  jasp_blake3_chunks(chunks)
+}
+
+.read_feather_cols <- function(path, col_names) {
+  rf <- arrow::ReadableFile$create(path)
+  on.exit(try(rf$close(), silent = TRUE), add = TRUE)
+  arrow::FeatherReader$create(rf)$Read(as.character(col_names))
+}
+
+.read_blobs_arrow <- function(col_specs) {
+  # col_specs: list of list(path=, blob_col=, out_name=)
+  n <- length(col_specs)
+  if (n == 0L) return(arrow::arrow_table())
+
+  paths <- vapply(col_specs, function(s) s$path, character(1L))
+  out_cols <- vector("list", n)
+  out_names <- vapply(col_specs, function(s) s$out_name, character(1L))
+
+  for (upath in unique(paths)) {
+    idxs <- which(paths == upath)
+    want_cols <- unique(vapply(col_specs[idxs], function(s) s$blob_col, character(1L)))
+    tbl <- .read_feather_cols(upath, want_cols)
+    t_names <- tbl$ColumnNames()
+    for (k in idxs) {
+      bc <- col_specs[[k]]$blob_col
+      if (!(bc %in% t_names)) {
+        stop(sprintf("Blob '%s' missing column '%s' (available: %s)",
+                     upath, bc, paste(t_names, collapse = ", ")), call. = FALSE)
+      }
+      out_cols[[k]] <- tbl[[bc]]
+    }
+  }
+  names(out_cols) <- out_names
+  do.call(arrow::arrow_table, out_cols)
+}
+
+.fingerprints_from_ds2 <- function(path, manifest, dataset_id, filter_hash) {
+  raw_cols <- manifest$columns
+  if (!is.list(raw_cols)) {
+    stop(sprintf("Dataset manifest '%s' missing 'columns' array", path), call. = FALSE)
+  }
+  ds_dir <- dirname(path)
+  ds_uid <- as.character(manifest$dataset_uid %||% "")
+  row_rev <- as.character(manifest$row_rev %||% 0L)
+
+  alias <- list()
+  display_aliases <- list()
+  token_to_display <- list()
+  column_paths <- list()
+  column_blob_cols <- list()
+  ordered_fields <- character(length(raw_cols))
+  phys_hashes <- list()
+
+  for (i in seq_along(raw_cols)) {
+    entry <- raw_cols[[i]]
+    phys <- as.character(entry$name)
+    rel_blob <- as.character(entry$blob)
+    blob_col <- entry$blob_col
+    if (!is.character(blob_col) || length(blob_col) != 1L || !nzchar(blob_col)) {
+      stop(sprintf("Dataset manifest '%s' column '%s' missing 'blob_col'", path, phys), call. = FALSE)
+    }
+    blob_path <- normalizePath(file.path(ds_dir, rel_blob), winslash = "/", mustWork = FALSE)
+    column_paths[[phys]] <- blob_path
+    column_blob_cols[[phys]] <- blob_col
+    ordered_fields[i] <- phys
+    alias[[phys]] <- phys
+
+    disp_raw <- entry$display_name
+    if (is.character(disp_raw) && length(disp_raw) == 1L && nzchar(disp_raw)) {
+      if (is.null(display_aliases[[disp_raw]])) display_aliases[[disp_raw]] <- phys
+      if (!identical(phys, disp_raw)) token_to_display[[phys]] <- disp_raw
+    }
+
+    crev <- as.character(entry$col_rev %||% 0L)
+    atype <- as.character(entry$arrow_type %||% "")
+    ctype <- as.character(entry$level %||% entry$type %||% "")
+    phys_hashes[[phys]] <- jasp_blake3_chunks(list(
+      charToRaw("jasp-basecol-v1"), as.raw(0L),
+      charToRaw(ds_uid), as.raw(0L),
+      charToRaw(row_rev), as.raw(0L),
+      charToRaw(phys), as.raw(0L),
+      charToRaw(atype), as.raw(0L),
+      charToRaw(ctype), as.raw(0L),
+      charToRaw(crev)
+    ))
+  }
+
+  for (disp in names(display_aliases)) {
+    if (is.null(alias[[disp]])) alias[[disp]] <- display_aliases[[disp]]
+  }
+
+  row_h <- jasp_blake3_chunks(list(
+    charToRaw("jasp-baserow-v1"), as.raw(0L),
+    charToRaw(ds_uid), as.raw(0L),
+    charToRaw(row_rev)
+  ))
+
+  col_hashes <- phys_hashes
+  for (logical_nm in names(alias)) {
+    phys <- alias[[logical_nm]]
+    if (!is.null(phys_hashes[[phys]])) col_hashes[[logical_nm]] <- phys_hashes[[phys]]
+  }
+
+  num_rows <- if (!is.null(manifest$rows)) as.integer(manifest$rows) else NULL
+  base_row_rev <- if (!is.null(manifest$row_rev)) as.integer(manifest$row_rev) else NULL
+
+  .new_fingerprints(
+    dataset_id = dataset_id,
+    row_structure_hash = row_h,
+    filter_hash = filter_hash,
+    col_hashes = col_hashes,
+    column_aliases = alias,
+    token_to_display = token_to_display,
+    base_row_column = NULL,
+    column_paths = column_paths,
+    column_blob_cols = column_blob_cols,
+    ordered_fields = ordered_fields,
+    base_row_path = NULL,
+    num_rows = num_rows,
+    base_rows = num_rows,
+    base_row_rev = base_row_rev
+  )
+}
+
+.fingerprints_from_av2 <- function(path, manifest, dataset_id, filter_hash) {
+  raw_cols <- manifest$columns
+  if (!is.list(raw_cols)) {
+    stop(sprintf("View manifest '%s' missing 'columns' array", path), call. = FALSE)
+  }
+  raw_tmap <- manifest$token_map
+  token_map <- if (is.list(raw_tmap) && length(raw_tmap) > 0L) {
+    lapply(raw_tmap, as.character)
+  } else {
+    list()
+  }
+  brc_raw <- manifest$base_row_column
+  base_row_col <- if (is.character(brc_raw) && length(brc_raw) == 1L && nzchar(brc_raw)) brc_raw else NULL
+  brp_raw <- manifest$base_row_path
+  base_row_path <- if (is.character(brp_raw) && length(brp_raw) == 1L && nzchar(brp_raw)) brp_raw else NULL
+
+  alias <- list()
+  token_aliases <- list()
+  display_aliases <- list()
+  token_to_display <- list()
+  for (tk in names(token_map)) {
+    dv <- token_map[[tk]]
+    if (nzchar(dv)) token_to_display[[tk]] <- dv
+  }
+  column_paths <- list()
+  column_blob_cols <- list()
+  ordered_fields <- character(length(raw_cols))
+
+  for (i in seq_along(raw_cols)) {
+    entry <- raw_cols[[i]]
+    phys <- as.character(entry$field)
+    blob_path <- as.character(entry$path)
+    blob_col <- entry$blob_col
+    if (!is.character(blob_col) || length(blob_col) != 1L || !nzchar(blob_col)) {
+      stop(sprintf("View manifest '%s' column '%s' missing 'blob_col'", path, phys), call. = FALSE)
+    }
+    column_paths[[phys]] <- blob_path
+    column_blob_cols[[phys]] <- blob_col
+    ordered_fields[i] <- phys
+    alias[[phys]] <- phys
+
+    tok <- entry$token
+    if (is.character(tok) && length(tok) == 1L && nzchar(tok)) {
+      disp <- token_map[[tok]]
+      if (!is.null(disp) && nzchar(disp)) {
+        if (is.null(display_aliases[[disp]])) display_aliases[[disp]] <- phys
+        token_to_display[[phys]] <- disp
+      }
+      if (is.null(token_aliases[[tok]])) token_aliases[[tok]] <- phys
+    } else if (length(token_map) > 0L) {
+      for (suf in .VIEW_CAST_SUFFIXES) {
+        if (endsWith(phys, suf)) {
+          t_base <- substr(phys, 1L, nchar(phys) - nchar(suf))
+          disp <- token_map[[t_base]]
+          if (!is.null(disp) && nzchar(disp)) {
+            if (is.null(display_aliases[[disp]])) display_aliases[[disp]] <- phys
+            token_to_display[[phys]] <- disp
+          }
+          if (is.null(token_aliases[[t_base]])) token_aliases[[t_base]] <- phys
+          break
+        }
+      }
+    }
+  }
+
+  for (tk in names(token_aliases)) {
+    if (is.null(alias[[tk]])) alias[[tk]] <- token_aliases[[tk]]
+  }
+  for (disp in names(display_aliases)) {
+    if (is.null(alias[[disp]])) alias[[disp]] <- display_aliases[[disp]]
+  }
+
+  rmh <- manifest$row_mask_hash
+  raw_ch <- manifest$col_hashes
+  phys_hashes <- list()
+  has_precomputed <- is.character(rmh) && length(rmh) == 1L && nzchar(rmh) &&
+    is.list(raw_ch) &&
+    all(vapply(ordered_fields, function(f) {
+      v <- raw_ch[[f]]
+      is.character(v) && length(v) == 1L && nzchar(v)
+    }, logical(1L)))
+
+  if (has_precomputed) {
+    row_h <- rmh
+    for (f in ordered_fields) phys_hashes[[f]] <- as.character(raw_ch[[f]])
+    if (!is.null(base_row_col) && is.character(raw_ch[[base_row_col]]) && nzchar(raw_ch[[base_row_col]])) {
+      phys_hashes[[base_row_col]] <- as.character(raw_ch[[base_row_col]])
+    }
+  } else {
+    specs <- lapply(ordered_fields, function(f) {
+      list(path = column_paths[[f]], blob_col = column_blob_cols[[f]], out_name = f)
+    })
+    tbl <- .read_blobs_arrow(specs)
+    sch <- tbl$schema
+    for (i in seq_along(ordered_fields)) {
+      f <- ordered_fields[i]
+      phys_hashes[[f]] <- .hash_arrow_column_fallback(tbl[[i]], sch$field(i - 1L))
+    }
+    nrows <- as.integer(manifest$rows %||% 0L)
+    rh_chunks <- list(charToRaw(paste0("rows:", nrows)))
+    if (!is.null(base_row_col) && !is.null(base_row_path)) {
+      br_tbl <- .read_blobs_arrow(list(list(path = base_row_path, blob_col = base_row_col, out_name = base_row_col)))
+      br_hash <- .hash_arrow_column_fallback(br_tbl[[1L]], br_tbl$schema$field(0L))
+      phys_hashes[[base_row_col]] <- br_hash
+      rh_chunks[[length(rh_chunks) + 1L]] <- as.raw(0L)
+      rh_chunks[[length(rh_chunks) + 1L]] <- charToRaw("baserow:")
+      rh_chunks[[length(rh_chunks) + 1L]] <- charToRaw(br_hash)
+    }
+    row_h <- jasp_blake3_chunks(rh_chunks)
+  }
+
+  col_hashes <- phys_hashes
+  for (logical_nm in names(alias)) {
+    phys <- alias[[logical_nm]]
+    if (!is.null(phys_hashes[[phys]])) col_hashes[[logical_nm]] <- phys_hashes[[phys]]
+  }
+
+  num_rows <- if (!is.null(manifest$rows)) as.integer(manifest$rows) else NULL
+  base_rows <- if (!is.null(manifest$base_rows)) as.integer(manifest$base_rows) else num_rows
+  base_row_rev <- if (!is.null(manifest$base_row_rev)) as.integer(manifest$base_row_rev) else NULL
+
+  .new_fingerprints(
+    dataset_id = dataset_id,
+    row_structure_hash = row_h,
+    filter_hash = filter_hash,
+    col_hashes = col_hashes,
+    column_aliases = alias,
+    token_to_display = token_to_display,
+    base_row_column = base_row_col,
+    column_paths = column_paths,
+    column_blob_cols = column_blob_cols,
+    ordered_fields = ordered_fields,
+    base_row_path = base_row_path,
+    num_rows = num_rows,
+    base_rows = base_rows,
+    base_row_rev = base_row_rev
+  )
+}
+
+.fingerprints_from_arrow <- function(path, dataset_id = "ds-1", filter_hash = "") {
+  if (grepl("\\.(json|av2|ds2)$", path, ignore.case = TRUE)) {
+    manifest <- jsonlite::fromJSON(path, simplifyVector = FALSE)
+    fmt <- manifest$format_version %||% manifest$format
+    if (identical(fmt, .VIEW_FORMAT_VERSION)) {
+      return(.fingerprints_from_av2(path, manifest, dataset_id, filter_hash))
+    }
+    if (identical(fmt, .DATASET_FORMAT_VERSION)) {
+      return(.fingerprints_from_ds2(path, manifest, dataset_id, filter_hash))
+    }
+    stop(sprintf("Unsupported manifest format_version '%s' in '%s'", as.character(fmt %||% ""), path),
+         call. = FALSE)
+  }
+
+  # Footer-only schema read (never materializes record batches!).
+  rf <- arrow::ReadableFile$create(path)
+  on.exit(try(rf$close(), silent = TRUE), add = TRUE)
+  reader <- arrow::RecordBatchFileReader$create(rf)
+  sch <- reader$schema
+  fnames <- sch$names
+
+  alias <- list()
+  display_aliases <- list()
+  token_to_display <- list()
+  base_row_col <- if ("__base_row" %in% fnames) "__base_row" else NULL
+  ordered_fields <- setdiff(fnames, base_row_col)
+
+  for (i in seq_along(fnames)) {
+    phys <- fnames[i]
+    if (!is.null(base_row_col) && identical(phys, base_row_col)) next
+    alias[[phys]] <- phys
+    fmeta <- sch$field(i - 1L)$metadata
+    disp <- fmeta[["jasp:display_name"]]
+    if (is.character(disp) && length(disp) == 1L && nzchar(disp)) {
+      if (is.null(display_aliases[[disp]])) display_aliases[[disp]] <- phys
+      if (!identical(phys, disp)) token_to_display[[phys]] <- disp
+    }
+  }
+  for (disp in names(display_aliases)) {
+    if (is.null(alias[[disp]])) alias[[disp]] <- display_aliases[[disp]]
+  }
+
+  smeta <- sch$metadata
+  row_h <- NULL
+  phys_hashes <- NULL
+  num_rows <- NULL
+  base_row_rev <- NULL
+
+  if (!is.null(smeta) && length(smeta) > 0L) {
+    ds_uid <- smeta[["jasp:dataset_uid"]]
+    row_rev <- smeta[["jasp:row_rev"]]
+    if (!is.null(row_rev) && nzchar(row_rev)) {
+      base_row_rev <- suppressWarnings(as.integer(row_rev))
+      if (is.na(base_row_rev)) base_row_rev <- NULL
+    }
+    if (!is.null(ds_uid) && nzchar(ds_uid) && !is.null(row_rev) && nzchar(row_rev)) {
+      cand <- list()
+      ok <- TRUE
+      for (i in seq_along(fnames)) {
+        f <- sch$field(i - 1L)
+        fmeta <- f$metadata
+        if (!is.null(fmeta[["jasp:col_rev"]])) {
+          crev <- as.character(fmeta[["jasp:col_rev"]])
+          cand[[f$name]] <- jasp_blake3_chunks(list(
+            charToRaw("jasp-basecol-v1"), as.raw(0L),
+            charToRaw(ds_uid), as.raw(0L),
+            charToRaw(row_rev), as.raw(0L),
+            charToRaw(f$name), as.raw(0L),
+            charToRaw(f$type$ToString()), as.raw(0L),
+            charToRaw(crev)
+          ))
+        } else if (!is.null(fmeta[["jasp:filter_mask_hash"]])) {
+          cand[[f$name]] <- as.character(fmeta[["jasp:filter_mask_hash"]])
+        } else {
+          ok <- FALSE
+          break
+        }
+      }
+      if (ok) {
+        row_h <- jasp_blake3_chunks(list(
+          charToRaw("jasp-baserow-v1"), as.raw(0L),
+          charToRaw(ds_uid), as.raw(0L),
+          charToRaw(row_rev)
+        ))
+        phys_hashes <- cand
+      }
+    }
+  }
+
+  if (is.null(phys_hashes) || is.null(row_h)) {
+    tbl <- reader$read_table()
+    num_rows <- as.integer(tbl$num_rows)
+    phys_hashes <- list()
+    for (i in seq_along(fnames)) {
+      phys_hashes[[fnames[i]]] <- .hash_arrow_column_fallback(tbl[[i]], sch$field(i - 1L))
+    }
+    rh_chunks <- list(charToRaw(paste0("rows:", num_rows)))
+    if (!is.null(base_row_col) && !is.null(phys_hashes[[base_row_col]])) {
+      rh_chunks[[length(rh_chunks) + 1L]] <- as.raw(0L)
+      rh_chunks[[length(rh_chunks) + 1L]] <- charToRaw("baserow:")
+      rh_chunks[[length(rh_chunks) + 1L]] <- charToRaw(phys_hashes[[base_row_col]])
+    }
+    row_h <- jasp_blake3_chunks(rh_chunks)
+  }
+
+  col_hashes <- phys_hashes
+  for (logical_nm in names(alias)) {
+    phys <- alias[[logical_nm]]
+    if (!is.null(phys_hashes[[phys]])) col_hashes[[logical_nm]] <- phys_hashes[[phys]]
+  }
+
+  .new_fingerprints(
+    dataset_id = dataset_id,
+    row_structure_hash = row_h,
+    filter_hash = filter_hash,
+    col_hashes = col_hashes,
+    column_aliases = alias,
+    token_to_display = token_to_display,
+    base_row_column = base_row_col,
+    column_paths = list(),
+    column_blob_cols = list(),
+    ordered_fields = ordered_fields,
+    base_row_path = NULL,
+    num_rows = num_rows,
+    base_rows = num_rows,
+    base_row_rev = base_row_rev
+  )
+}
+
+.new_fingerprints <- function(dataset_id, row_structure_hash, filter_hash,
+                              col_hashes, column_aliases, token_to_display,
+                              base_row_column, column_paths, column_blob_cols,
+                              ordered_fields, base_row_path,
+                              num_rows, base_rows, base_row_rev) {
+  fp <- new.env(parent = emptyenv())
+  fp$dataset_id <- dataset_id
+  fp$row_structure_hash <- row_structure_hash
+  fp$filter_hash <- filter_hash
+  fp$col_hashes <- col_hashes
+  fp$column_aliases <- column_aliases
+  fp$token_to_display <- token_to_display
+  fp$base_row_column <- base_row_column
+  fp$column_paths <- column_paths
+  fp$column_blob_cols <- column_blob_cols
+  fp$ordered_fields <- ordered_fields
+  fp$base_row_path <- base_row_path
+  fp$num_rows <- num_rows
+  fp$base_rows <- base_rows
+  fp$base_row_rev <- base_row_rev
+  fp$.token_regex <- NULL
+  fp$.token_regex_ready <- FALSE
+
+  fp$resolve_physical <- function(col) {
+    fp$column_aliases[[col]] %||% col
+  }
+  fp$display_name <- function(col) {
+    fp$token_to_display[[col]] %||% col
+  }
+  fp$get_token_regex <- function() {
+    if (!fp$.token_regex_ready) {
+      fp$.token_regex <- .compile_token_regex(fp$token_to_display)
+      fp$.token_regex_ready <- TRUE
+    }
+    fp$.token_regex
+  }
+  fp$decode_text <- function(text) {
+    .decode_text_with_map(text, fp$token_to_display, fp$get_token_regex())
+  }
+  fp$decode_result_tree <- function(obj) {
+    .decode_tree_with_map(obj, fp$token_to_display, pattern = fp$get_token_regex())
+  }
+  fp$fingerprint_for_columns <- function(columns = NULL) {
+    if (is.null(columns)) {
+      keys <- sort(names(fp$col_hashes))
+    } else {
+      keys <- sort(unique(as.character(columns)))
+      missing_cols <- setdiff(keys, names(fp$col_hashes))
+      if (length(missing_cols) > 0L) {
+        stop(sprintf("Column(s) not present in dataset '%s': %s",
+                     fp$dataset_id, paste(missing_cols, collapse = ", ")), call. = FALSE)
+      }
+    }
+    chunks <- list(
+      charToRaw("jasp-data-v1"), as.raw(0L),
+      charToRaw(fp$dataset_id), as.raw(0L),
+      charToRaw(fp$row_structure_hash), as.raw(0L),
+      charToRaw(fp$filter_hash), as.raw(0L)
+    )
+    for (col in keys) {
+      chunks[[length(chunks) + 1L]] <- charToRaw(col)
+      chunks[[length(chunks) + 1L]] <- charToRaw("=")
+      chunks[[length(chunks) + 1L]] <- charToRaw(fp$col_hashes[[col]])
+      chunks[[length(chunks) + 1L]] <- as.raw(0L)
+    }
+    jasp_blake3_chunks(chunks)
+  }
+
+  class(fp) <- "jasp_fingerprints"
+  fp
+}
+
+.resolve_num_rows <- function(path, fp) {
+  if (!is.null(fp$num_rows)) return(fp$num_rows)
+  if (length(fp$column_paths) > 0L) {
+    first_blob <- fp$column_paths[[1L]]
+    rf <- arrow::ReadableFile$create(first_blob)
+    on.exit(try(rf$close(), silent = TRUE), add = TRUE)
+    r <- arrow::RecordBatchFileReader$create(rf)
+    n <- 0L
+    for (i in seq_len(r$num_record_batches)) n <- n + as.integer(r$get_batch(i - 1L)$num_rows)
+    fp$num_rows <- n
+  } else {
+    rf <- arrow::ReadableFile$create(path)
+    on.exit(try(rf$close(), silent = TRUE), add = TRUE)
+    r <- arrow::RecordBatchFileReader$create(rf)
+    n <- 0L
+    for (i in seq_len(r$num_record_batches)) n <- n + as.integer(r$get_batch(i - 1L)$num_rows)
+    fp$num_rows <- n
+  }
+  fp$num_rows
+}
+
+.materialize_columns_arrow <- function(path, fp, columns, include_row_id = FALSE) {
+  # Map logical requested column names -> physical field names while preserving order & deduping.
+  phys_cols <- character(0)
+  out_names <- character(0)
+  seen_phys <- character(0)
+  for (logical_nm in columns) {
+    phys <- fp$resolve_physical(logical_nm)
+    if (!(phys %in% seen_phys)) {
+      seen_phys <- c(seen_phys, phys)
+      phys_cols <- c(phys_cols, phys)
+      out_names <- c(out_names, logical_nm)
+    }
+  }
+
+  if (length(fp$column_paths) > 0L) {
+    specs <- lapply(seq_along(phys_cols), function(i) {
+      p <- phys_cols[i]
+      list(path = fp$column_paths[[p]], blob_col = fp$column_blob_cols[[p]], out_name = out_names[i])
+    })
+    has_ext_br <- isTRUE(include_row_id) && !is.null(fp$base_row_column) && !is.null(fp$base_row_path)
+    if (has_ext_br) {
+      specs <- c(list(list(path = fp$base_row_path, blob_col = fp$base_row_column, out_name = "__row_id")), specs)
+    }
+    tbl <- .read_blobs_arrow(specs)
+    if (isTRUE(include_row_id)) {
+      if (has_ext_br) {
+        # Ensure __row_id is Int32
+        br_arr <- tbl[["__row_id"]]$cast(arrow::int32())
+        cols <- lapply(tbl$ColumnNames(), function(nm) if (nm == "__row_id") br_arr else tbl[[nm]])
+        names(cols) <- tbl$ColumnNames()
+        tbl <- do.call(arrow::arrow_table, cols)
+      } else {
+        nr <- as.integer(tbl$num_rows)
+        br_arr <- arrow::Array$create(seq.int(0L, length.out = nr), type = arrow::int32())
+        cols <- c(list("__row_id" = br_arr), stats::setNames(lapply(tbl$ColumnNames(), function(nm) tbl[[nm]]), tbl$ColumnNames()))
+        tbl <- do.call(arrow::arrow_table, cols)
+      }
+    }
+    return(tbl)
+  }
+
+  # Monolithic Feather / Arrow file
+  has_emb_br <- isTRUE(include_row_id) && !is.null(fp$base_row_column) && !(fp$base_row_column %in% phys_cols)
+  sel_cols <- if (has_emb_br) c(fp$base_row_column, phys_cols) else phys_cols
+  if (length(sel_cols) == 0L) {
+    nr <- .resolve_num_rows(path, fp)
+    if (isTRUE(include_row_id)) {
+      return(arrow::arrow_table("__row_id" = arrow::Array$create(seq.int(0L, length.out = nr), type = arrow::int32())))
+    }
+    return(arrow::arrow_table())
+  }
+  tbl <- .read_feather_cols(path, sel_cols)
+  final_names <- if (has_emb_br) c("__row_id", out_names) else out_names
+  cols <- lapply(seq_along(sel_cols), function(i) {
+    arr <- tbl[[sel_cols[i]]]
+    if (has_emb_br && i == 1L) arr$cast(arrow::int32()) else arr
+  })
+  names(cols) <- final_names
+  if (isTRUE(include_row_id) && !has_emb_br) {
+    nr <- as.integer(tbl$num_rows)
+    br_arr <- arrow::Array$create(seq.int(0L, length.out = nr), type = arrow::int32())
+    cols <- c(list("__row_id" = br_arr), cols)
+  }
+  do.call(arrow::arrow_table, cols)
+}
+
+#' Construct an enforced column-projected lazy `jasp_dataset_view`.
+#' @export
+jasp_dataset_view <- function(path, fingerprints, columns) {
+  req <- as.character(columns)
+  seen <- character(0)
+  for (col_nm in req) {
+    if (is.null(fingerprints$col_hashes[[col_nm]])) {
+      stop(sprintf("Column '%s' not found in dataset '%s'", col_nm, fingerprints$dataset_id), call. = FALSE)
+    }
+    if (!(col_nm %in% seen)) seen <- c(seen, col_nm)
+  }
+
+  v <- new.env(parent = emptyenv())
+  v$.path <- path
+  v$.fingerprints <- fingerprints
+  v$dataset_id <- fingerprints$dataset_id
+  v$columns <- seen
+  v$fingerprint <- fingerprints$fingerprint_for_columns(seen)
+  v$num_cols <- length(seen)
+  v$base_row_rev <- fingerprints$base_row_rev
+  v$base_row_path <- fingerprints$base_row_path
+
+  makeActiveBinding("num_rows", function() .resolve_num_rows(v$.path, v$.fingerprints), v)
+  makeActiveBinding("base_rows", function() v$.fingerprints$base_rows %||% v$num_rows, v)
+
+  v$display_name <- function(column) v$.fingerprints$display_name(column)
+  v$decode_text  <- function(text) v$.fingerprints$decode_text(text)
+
+  v$select <- function(cols) {
+    req2 <- as.character(cols)
+    disallowed <- setdiff(req2, v$columns)
+    if (length(disallowed) > 0L) {
+      stop(structure(
+        list(message = sprintf("Cannot select column(s) [%s] outside projected DatasetView [%s]",
+                               paste(disallowed, collapse = ", "),
+                               paste(v$columns, collapse = ", "))),
+        class = c("jasp_projection_error", "error", "condition")
+      ))
+    }
+    jasp_dataset_view(v$.path, v$.fingerprints, req2)
+  }
+
+  v$to_arrow <- function(include_row_id = FALSE) {
+    .materialize_columns_arrow(v$.path, v$.fingerprints, v$columns, include_row_id = include_row_id)
+  }
+
+  v$to_data_frame <- function(include_row_id = FALSE) {
+    tbl <- v$to_arrow(include_row_id = include_row_id)
+    if (tbl$num_columns == 0L) {
+      return(structure(list(), class = "data.frame", row.names = c(NA_integer_, as.integer(v$num_rows))))
+    }
+    as.data.frame(tbl)
+  }
+
+  v$to_tibble <- function(include_row_id = FALSE) {
+    df <- v$to_data_frame(include_row_id = include_row_id)
+    if (requireNamespace("tibble", quietly = TRUE)) tibble::as_tibble(df) else df
+  }
+
+  v$base_row_ids <- function() {
+    brc <- v$.fingerprints$base_row_column
+    if (is.null(brc)) return(NULL)
+    if (!is.null(v$.fingerprints$base_row_path)) {
+      tbl <- arrow::read_feather(v$.fingerprints$base_row_path, as_data_frame = FALSE)
+      return(as.integer(tbl[[brc]]$as_vector()))
+    }
+    tbl <- .read_feather_cols(v$.path, brc)
+    as.integer(tbl[[brc]]$as_vector())
+  }
+
+  class(v) <- "jasp_dataset_view"
+  v
+}
+
+#' Construct a `jasp_dataset` backed by an `av2` manifest, `ds2` manifest, or Arrow/Feather file.
+#' @export
+jasp_dataset <- function(path, fingerprints = NULL, dataset_id = "ds-1", filter_hash = "") {
+  norm_path <- normalizePath(path, winslash = "/", mustWork = FALSE)
+  fp <- fingerprints %||% .fingerprints_from_arrow(norm_path, dataset_id = dataset_id, filter_hash = filter_hash)
+
+  ds <- new.env(parent = emptyenv())
+  ds$.path <- norm_path
+  ds$path <- norm_path
+  ds$fingerprints <- fp
+  ds$dataset_id <- fp$dataset_id
+  ds$columns <- names(fp$col_hashes)
+  ds$fingerprint <- fp$fingerprint_for_columns(NULL)
+  ds$base_row_rev <- fp$base_row_rev
+  ds$base_row_path <- fp$base_row_path
+
+  makeActiveBinding("display_columns", function() {
+    ord <- if (length(fp$ordered_fields) > 0L) fp$ordered_fields else names(fp$col_hashes)
+    vapply(ord, fp$display_name, character(1L), USE.NAMES = FALSE)
+  }, ds)
+  makeActiveBinding("num_rows", function() .resolve_num_rows(ds$.path, fp), ds)
+  makeActiveBinding("num_cols", function() {
+    if (length(fp$ordered_fields) > 0L) length(fp$ordered_fields)
+    else length(unique(unlist(fp$column_aliases, use.names = FALSE)))
+  }, ds)
+  makeActiveBinding("base_rows", function() fp$base_rows %||% ds$num_rows, ds)
+
+  ds$display_name <- function(column) fp$display_name(column)
+  ds$decode_text  <- function(text) fp$decode_text(text)
+  ds$decode_result_tree <- function(obj) fp$decode_result_tree(obj)
+
+  ds$select <- function(columns) {
+    cols <- as.character(columns)
+    # Salsa dynamic read-tracking hook: record accessed columns when called inside a tracked step.
+    .record_dataset_col_reads(ds$dataset_id, cols)
+    jasp_dataset_view(ds$.path, fp, cols)
+  }
+
+  ds$to_arrow <- function(include_row_id = FALSE) {
+    .record_dataset_read_all(ds$dataset_id)
+    ord <- if (length(fp$ordered_fields) > 0L) fp$ordered_fields else names(fp$col_hashes)
+    .materialize_columns_arrow(ds$.path, fp, ord, include_row_id = include_row_id)
+  }
+
+  ds$to_data_frame <- function(include_row_id = FALSE, display_names = FALSE) {
+    tbl <- ds$to_arrow(include_row_id = include_row_id)
+    if (tbl$num_columns == 0L) {
+      return(structure(list(), class = "data.frame", row.names = c(NA_integer_, as.integer(ds$num_rows))))
+    }
+    df <- as.data.frame(tbl)
+    if (isTRUE(display_names) && length(fp$token_to_display) > 0L) {
+      used <- character(0)
+      new_names <- names(df)
+      for (i in seq_along(new_names)) {
+        col <- new_names[i]
+        if (identical(col, "__row_id")) {
+          used <- c(used, col)
+          next
+        }
+        disp <- fp$display_name(col)
+        cand <- disp
+        suffix <- 2L
+        while (cand %in% used) {
+          cand <- paste0(disp, "_", suffix)
+          suffix <- suffix + 1L
+        }
+        used <- c(used, cand)
+        new_names[i] <- cand
+      }
+      names(df) <- new_names
+    }
+    df
+  }
+
+  ds$to_tibble <- function(include_row_id = FALSE, display_names = FALSE) {
+    df <- ds$to_data_frame(include_row_id = include_row_id, display_names = display_names)
+    if (requireNamespace("tibble", quietly = TRUE)) tibble::as_tibble(df) else df
+  }
+
+  class(ds) <- "jasp_dataset"
+  ds
+}
+
+#' Convenience helper (mainly for tests): write a data.frame to Arrow IPC and open as `jasp_dataset`.
+#' @export
+jasp_dataset_from_df <- function(df, path, dataset_id = "test-ds", filter_hash = "") {
+  dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+  arrow::write_feather(df, path, compression = "lz4")
+  jasp_dataset(path, dataset_id = dataset_id, filter_hash = filter_hash)
+}

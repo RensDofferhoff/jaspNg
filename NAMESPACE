@@ -1,0 +1,92 @@
+useDynLib(jaspNg, .registration = TRUE)
+
+# Infix decorator operator
+export("%jasp%")
+
+# Native & determinism helpers
+export(jasp_blake3)
+export(jasp_blake3_chunks)
+export(jasp_sexp_addr)
+export(jasp_has_externalptr)
+export(jasp_with_seed)
+export(jasp_strip_srcref)
+export(jasp_strip_model_env)
+
+# Data handles & D11 decoding
+export(decode_jasp_token)
+export(jasp_dataset)
+export(jasp_dataset_view)
+export(jasp_dataset_from_df)
+
+# Typed options
+export(jasp_options)
+export(opt_string)
+export(opt_number)
+export(opt_int)
+export(opt_bool)
+export(opt_enum)
+export(opt_var)
+export(opt_vars)
+export(opt_list)
+export(opt_any)
+export(validate_jasp_options)
+export(options_accepted_names)
+export(jasp_validation_error)
+
+S3method("$", jasp_options)
+S3method("[[", jasp_options)
+S3method("[", jasp_options)
+S3method(as.list, jasp_options)
+S3method(names, jasp_options)
+
+# CAS & caching
+export(jasp_local_disk_cas)
+export(jasp_cas_encode)
+export(jasp_encode_value)
+export(jasp_decode_value)
+export(hash_step_key)
+
+S3method(jasp_cas_encode, default)
+
+# Runtime, decorators, limits, progress, streaming
+export(jasp_analysis)
+export(jasp_step)
+export(jasp_run_analysis)
+export(jasp_current_context)
+export(jasp_check_cancelled)
+export(jasp_check_limit)
+export(jasp_progress)
+export(jasp_decode)
+
+# Results & declarative outputs
+export(jasp_report)
+export(jasp_col)
+export(jasp_footnote)
+export(jasp_to_json)
+
+# Module registry & discovery
+export(jasp_module)
+export(jasp_pkg_ui_dir)
+export(jasp_bind_package_metadata)
+export(jasp_module_get_analysis)
+export(jasp_discover_modules)
+
+S3method("$", jasp_module)
+
+# Worker & live developer attach
+export(pack_frame)
+export(unpack_frame)
+export(normalize_nng_url)
+export(resolve_channel_url)
+export(discover_worker_url)
+export(execute_work_item)
+export(run_worker)
+export(attach_dev_session)
+
+# 4-layer testing & validation
+export(jasp_make_encoded_dataset)
+export(expect_valid_document)
+export(expect_no_leaked_tokens)
+export(expect_table_close)
+export(jasp_test_run)
+export(jasp_check)
