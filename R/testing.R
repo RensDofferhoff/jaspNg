@@ -18,7 +18,7 @@
 
 .d11_encode_name <- function(display_name) {
   raw_b <- charToRaw(enc2utf8(display_name))
-  paste0(.TOKEN_PREFIX, paste(sprintf("%02x", as.integer(raw_b)), collapse = ""))
+  paste0(.TOKEN_PREFIX, paste(sprintf("%02x", as.integer(raw_b)), collapse = ""), .TOKEN_SUFFIX)
 }
 
 #' Build a realistic `av2` clumped-blob manifest with D11 `jasp_enc_hex_*` tokens for tests.

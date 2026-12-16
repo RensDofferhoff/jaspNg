@@ -43,11 +43,11 @@ test_that("av2 view manifest supports clumped blobs, base_row_ids, and O(1) mani
   br_blob <- normalizePath(file.path(td, "base_row.arrow"), winslash = "/", mustWork = FALSE)
 
   arrow::write_feather(arrow::arrow_table(
-    jasp_enc_hex_78 = c(10.0, 20.0, 30.0),
-    jasp_enc_hex_79 = c(1.0, 2.0, 3.0)
+    jasp_enc_hex_78_end = c(10.0, 20.0, 30.0),
+    jasp_enc_hex_79_end = c(1.0, 2.0, 3.0)
   ), blob1, compression = "uncompressed")
   arrow::write_feather(arrow::arrow_table(
-    jasp_enc_hex_67 = c("A", "B", "A")
+    jasp_enc_hex_67_end = c("A", "B", "A")
   ), blob2, compression = "uncompressed")
   arrow::write_feather(arrow::arrow_table(
     `__base_row` = arrow::Array$create(c(2L, 5L, 9L), type = arrow::int32())
@@ -63,19 +63,19 @@ test_that("av2 view manifest supports clumped blobs, base_row_ids, and O(1) mani
     base_row_column = "__base_row",
     row_mask_hash = "rmh-001",
     token_map = list(
-      jasp_enc_hex_78 = "x",
-      jasp_enc_hex_79 = "y",
-      jasp_enc_hex_67 = "g"
+      jasp_enc_hex_78_end = "x",
+      jasp_enc_hex_79_end = "y",
+      jasp_enc_hex_67_end = "g"
     ),
     col_hashes = list(
-      jasp_enc_hex_78 = "h-x",
-      jasp_enc_hex_79 = "h-y",
-      jasp_enc_hex_67 = "h-g"
+      jasp_enc_hex_78_end = "h-x",
+      jasp_enc_hex_79_end = "h-y",
+      jasp_enc_hex_67_end = "h-g"
     ),
     columns = list(
-      list(field = "jasp_enc_hex_78", token = "jasp_enc_hex_78", path = blob1, blob_col = "jasp_enc_hex_78"),
-      list(field = "jasp_enc_hex_79", token = "jasp_enc_hex_79", path = blob1, blob_col = "jasp_enc_hex_79"),
-      list(field = "jasp_enc_hex_67", token = "jasp_enc_hex_67", path = blob2, blob_col = "jasp_enc_hex_67")
+      list(field = "jasp_enc_hex_78_end", token = "jasp_enc_hex_78_end", path = blob1, blob_col = "jasp_enc_hex_78_end"),
+      list(field = "jasp_enc_hex_79_end", token = "jasp_enc_hex_79_end", path = blob1, blob_col = "jasp_enc_hex_79_end"),
+      list(field = "jasp_enc_hex_67_end", token = "jasp_enc_hex_67_end", path = blob2, blob_col = "jasp_enc_hex_67_end")
     )
   )
   writeLines(jsonlite::toJSON(manifest, auto_unbox = TRUE), av2_path)
@@ -85,16 +85,16 @@ test_that("av2 view manifest supports clumped blobs, base_row_ids, and O(1) mani
   expect_equal(ds$num_rows, 3L)
   expect_equal(ds$base_rows, 10L)
   expect_equal(ds$base_row_rev, 4L)
-  expect_equal(ds$display_name("jasp_enc_hex_78"), "x")
-  expect_equal(ds$display_name("jasp_enc_hex_79"), "y")
-  expect_equal(ds$display_name("jasp_enc_hex_67"), "g")
+  expect_equal(ds$display_name("jasp_enc_hex_78_end"), "x")
+  expect_equal(ds$display_name("jasp_enc_hex_79_end"), "y")
+  expect_equal(ds$display_name("jasp_enc_hex_67_end"), "g")
   expect_equal(ds$display_columns, c("x", "y", "g"))
 
   # Alias resolution: both encoded token and decoded display name resolve cleanly
-  v <- ds$select(c("jasp_enc_hex_78", "g"))
+  v <- ds$select(c("jasp_enc_hex_78_end", "g"))
   df <- v$to_data_frame(include_row_id = TRUE)
   expect_equal(df[["__row_id"]], c(2L, 5L, 9L))
-  expect_equal(df[["jasp_enc_hex_78"]], c(10, 20, 30))
+  expect_equal(df[["jasp_enc_hex_78_end"]], c(10, 20, 30))
   expect_equal(df[["g"]], c("A", "B", "A"))
   expect_equal(v$base_row_ids(), c(2L, 5L, 9L))
 
@@ -104,9 +104,9 @@ test_that("av2 view manifest supports clumped blobs, base_row_ids, and O(1) mani
     "ds-1", as.raw(0L),
     "rmh-001", as.raw(0L),
     "flt-abc", as.raw(0L),
-    "jasp_enc_hex_78=h-x", as.raw(0L)
+    "jasp_enc_hex_78_end=h-x", as.raw(0L)
   ))
-  expect_equal(ds$select("jasp_enc_hex_78")$fingerprint, expected_fp)
+  expect_equal(ds$select("jasp_enc_hex_78_end")$fingerprint, expected_fp)
 })
 
 test_that("ds2 dataset manifest computes O(1) jasp-baserow-v1 / jasp-basecol-v1 BLAKE3 fingerprints", {
@@ -155,8 +155,11 @@ test_that("ds2 dataset manifest computes O(1) jasp-baserow-v1 / jasp-basecol-v1 
 test_that("D11 single-pass token decoder decodes hex tokens safely and preserves structural keys", {
   tok_score <- jaspNg:::.d11_encode_name("Score (A+B)")
   tok_group <- jaspNg:::.d11_encode_name("Group")
+  expect_true(endsWith(tok_score, "_end"))
   expect_equal(decode_jasp_token(tok_score), "Score (A+B)")
+  expect_equal(decode_jasp_token(paste0(tok_score, "_scale")), "Score (A+B)")
   expect_equal(decode_jasp_token(tok_group), "Group")
+  expect_null(decode_jasp_token("jasp_enc_hex_61"))
   expect_null(decode_jasp_token("plain_col"))
 
   td <- tempfile("jasp_d11_")
@@ -170,6 +173,11 @@ test_that("D11 single-pass token decoder decodes hex tokens safely and preserves
   ds <- enc$dataset
   ts <- enc$display_to_token[["Score (A+B)"]]
   tg <- enc$display_to_token[["Group"]]
+
+  # `_end` terminator allows decoding even when R concatenates hex-starting levels (`0`, `female`)
+  expect_equal(ds$decode_text(paste0(tg, "0 - ", tg, "1")), "Group0 - Group1")
+  expect_equal(ds$decode_text(paste0(tg, "female")), "Groupfemale")
+  expect_equal(ds$decode_text(paste0(ts, "_scale")), "Score (A+B)")
 
   # Structural keys (id, key, field, url, ...) must stay untouched while user labels/rows decode
   tree <- list(

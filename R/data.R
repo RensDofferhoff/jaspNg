@@ -3,6 +3,7 @@
 
 .VIEW_CAST_SUFFIXES <- c("_scale", "_nominal", "_ordinal")
 .TOKEN_PREFIX <- "jasp_enc_hex_"
+.TOKEN_SUFFIX <- "_end"
 .VIEW_FORMAT_VERSION <- "av2"
 .DATASET_FORMAT_VERSION <- "ds2"
 
@@ -12,7 +13,7 @@
   "outputKey", "targetDatasetId", "output_key", "dataset_id", "token"
 )
 
-#' Stateless D11 hex decoder for `jasp_enc_hex_<hex>` or `jasp_enc_hex_<hex>_<type>`.
+#' Stateless D11 hex decoder for `jasp_enc_hex_<hex>_end` or `jasp_enc_hex_<hex>_end_<type>`.
 #' @export
 decode_jasp_token <- function(value) {
   if (!is.character(value) || length(value) != 1L || is.na(value) || !startsWith(value, .TOKEN_PREFIX)) {
@@ -25,6 +26,10 @@ decode_jasp_token <- function(value) {
       break
     }
   }
+  if (!endsWith(rest, .TOKEN_SUFFIX)) {
+    return(NULL)
+  }
+  rest <- substr(rest, 1L, nchar(rest) - nchar(.TOKEN_SUFFIX))
   if (!nzchar(rest) || (nchar(rest) %% 2L) != 0L || !grepl("^[0-9a-f]+$", rest)) {
     return(NULL)
   }
@@ -45,7 +50,7 @@ decode_jasp_token <- function(value) {
   keys <- keys[order(nchar(keys), decreasing = TRUE)]
   parts <- vapply(keys, function(k) {
     esc <- .escape_regex(k)
-    if (any(endsWith(k, .VIEW_CAST_SUFFIXES))) {
+    if (endsWith(k, .TOKEN_SUFFIX) || any(endsWith(k, .VIEW_CAST_SUFFIXES))) {
       esc
     } else {
       paste0(esc, "(?![0-9a-f])")

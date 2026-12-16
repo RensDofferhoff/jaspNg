@@ -51,11 +51,11 @@ test_that("jasp_options validates types, camelCase aliases, ranges, enums, and v
 
   # Real Qt Desktop QML typed variable wrappers: { types: [...], value: [...] }
   qml_opts <- validate_jasp_options(schema, list(
-    dependent = list(types = list("scale", "scale"), value = list("jasp_enc_hex_79", "jasp_enc_hex_7a")),
-    grouping  = list(types = "nominal", value = "jasp_enc_hex_67")
+    dependent = list(types = list("scale", "scale"), value = list("jasp_enc_hex_79_end", "jasp_enc_hex_7a_end")),
+    grouping  = list(types = "nominal", value = "jasp_enc_hex_67_end")
   ))
-  expect_equal(qml_opts$dependent, c("jasp_enc_hex_79", "jasp_enc_hex_7a"))
-  expect_equal(qml_opts$grouping, "jasp_enc_hex_67")
+  expect_equal(qml_opts$dependent, c("jasp_enc_hex_79_end", "jasp_enc_hex_7a_end"))
+  expect_equal(qml_opts$grouping, "jasp_enc_hex_67_end")
 
   qml_empty <- validate_jasp_options(schema, list(
     dependent = list(types = list(), value = list()),
