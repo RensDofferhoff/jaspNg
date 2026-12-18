@@ -64,3 +64,29 @@ test_that("jasp_options validates types, camelCase aliases, ranges, enums, and v
   expect_equal(qml_empty$dependent, character(0))
   expect_null(qml_empty$grouping)
 })
+
+test_that("jasp_options recursively unwraps nested QML wrappers in opt_list / opt_any and keeps error messages non-empty", {
+  schema <- jasp_options(
+    terms = opt_list(default = list()),
+    extra = opt_any(default = NULL)
+  )
+  opts <- validate_jasp_options(schema, list(
+    terms = list(
+      list(
+        components = list(types = list("scale"), value = list("x1")),
+        isNuisance = FALSE
+      ),
+      list(value = "x2", types = "scale")
+    ),
+    extra = list(nested = list(value = "colA", optionKey = "value"), keep = 42)
+  ))
+  expect_equal(opts$terms[[1L]]$components, list("x1"))
+  expect_false(opts$terms[[1L]]$isNuisance)
+  expect_equal(opts$terms[[2L]], "x2")
+  expect_equal(opts$extra$nested, "colA")
+  expect_equal(opts$extra$keep, 42)
+
+  # Empty validation error gets non-empty fallback message
+  err <- tryCatch(jasp_validation_error(""), jasp_validation_error = function(e) e)
+  expect_true(nzchar(conditionMessage(err)))
+})

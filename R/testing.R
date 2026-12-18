@@ -144,10 +144,12 @@ expect_valid_document <- function(doc) {
   invisible(parsed)
 }
 
-#' Assert that zero raw `jasp_enc_hex_*` D11 tokens leaked into user-visible result fields.
+#' Assert that zero raw `jasp_enc_hex_*` D11 tokens leaked into user-visible result fields
+#' (and `node$id` when `check_ids = TRUE`, since `ApaTable` uses `node$id` for CSV export filenames).
 #' @export
-expect_no_leaked_tokens <- function(doc) {
+expect_no_leaked_tokens <- function(doc, check_ids = TRUE) {
   parsed <- jsonlite::fromJSON(jasp_to_json(doc), simplifyVector = FALSE)
+  skip_keys <- if (isTRUE(check_ids)) setdiff(.RESULT_STRUCTURAL_KEYS, "id") else .RESULT_STRUCTURAL_KEYS
   walk <- function(obj, path = "$") {
     if (is.character(obj)) {
       if (any(grepl(.TOKEN_PREFIX, obj, fixed = TRUE))) {
@@ -157,7 +159,7 @@ expect_no_leaked_tokens <- function(doc) {
       nms <- names(obj)
       for (i in seq_along(obj)) {
         k <- if (!is.null(nms)) nms[i] else ""
-        if (nzchar(k) && k %in% .RESULT_STRUCTURAL_KEYS) next
+        if (nzchar(k) && k %in% skip_keys) next
         sub_path <- if (nzchar(k)) paste0(path, ".", k) else sprintf("%s[%d]", path, i)
         walk(obj[[i]], sub_path)
       }
@@ -380,6 +382,59 @@ jasp_test_run <- function(analysis_fn, data = NULL, options = list(),
   unique(funcs)
 }
 
+.extract_qml_enum_values <- function(qml_text) {
+  # Extract literal string values inside RadioButtonGroup { name: "..." ... value: "..." }
+  # and DropDown { name: "..." ... values: [ { ..., value: "..." }, ... ] } blocks.
+  out <- list()
+  m <- gregexpr("\\b(RadioButtonGroup|DropDown)\\s*\\{", qml_text, perl = TRUE)[[1L]]
+  if (length(m) == 1L && m[1L] == -1L) return(out)
+  lens <- attr(m, "match.length")
+  chars <- strsplit(qml_text, "", fixed = TRUE)[[1L]]
+  n_tot <- length(chars)
+  for (i in seq_along(m)) {
+    pos <- m[i] + lens[i]
+    depth <- 1L
+    start <- pos
+    while (pos <= n_tot && depth > 0L) {
+      ch <- chars[pos]
+      if (ch == "{") depth <- depth + 1L
+      else if (ch == "}") depth <- depth - 1L
+      pos <- pos + 1L
+    }
+    if (pos - 2L < start) next
+    block <- paste0(chars[start:(pos - 2L)], collapse = "")
+    # Strip any nested RadioButtonGroup / DropDown blocks (they are visited independently by the outer loop)
+    repeat {
+      nm_sub <- regexpr("\\b(RadioButtonGroup|DropDown)\\s*\\{", block, perl = TRUE)
+      if (nm_sub[1L] == -1L) break
+      bch <- strsplit(block, "", fixed = TRUE)[[1L]]
+      nb <- length(bch)
+      sp <- nm_sub[1L] + attr(nm_sub, "match.length")
+      sd <- 1L
+      while (sp <= nb && sd > 0L) {
+        if (bch[sp] == "{") sd <- sd + 1L
+        else if (bch[sp] == "}") sd <- sd - 1L
+        sp <- sp + 1L
+      }
+      before <- if (nm_sub[1L] > 1L) paste0(bch[1:(nm_sub[1L] - 1L)], collapse = "") else ""
+      after  <- if (sp <= nb) paste0(bch[sp:nb], collapse = "") else ""
+      block <- paste0(before, after)
+    }
+    # Only match the top-level `name: "..."` before any nested child block
+    nm_m <- regexec('\\bname\\s*:\\s*"([^"]+)"', block, perl = TRUE)
+    nm_reg <- regmatches(block, nm_m)[[1L]]
+    if (length(nm_reg) < 2L) next
+    ctrl_name <- nm_reg[2L]
+    vm <- gregexpr('\\bvalue\\s*:\\s*"([^"]+)"', block, perl = TRUE)
+    v_hits <- regmatches(block, vm)[[1L]]
+    if (length(v_hits) > 0L) {
+      vals <- unique(sub('^.*value\\s*:\\s*"([^"]+)".*$', "\\1", v_hits, perl = TRUE))
+      out[[ctrl_name]] <- unique(c(out[[ctrl_name]], vals))
+    }
+  }
+  out
+}
+
 #' Validate a `jasp_module`'s manifest, `Description.qml`, QML forms, and option schemas.
 #' @export
 jasp_check <- function(mod, check_qml_options = FALSE) {
@@ -459,6 +514,31 @@ jasp_check <- function(mod, check_qml_options = FALSE) {
         if (length(unknown) > 0L) {
           warnings <- c(warnings, sprintf("%s.qml has controls not in options schema: %s",
                                           aname, paste(unknown, collapse = ", ")))
+        }
+        # Also cross-check QML RadioButtonGroup / DropDown literal string values against opt_enum choices.
+        qml_enums <- .extract_qml_enum_values(qml_text)
+        if (length(qml_enums) > 0L && inherits(spec$options, "jasp_options_schema")) {
+          alias_to_field <- list()
+          for (fname in names(spec$options$fields)) {
+            fld <- spec$options$fields[[fname]]
+            if (identical(fld$kind, "enum")) {
+              keys <- unique(c(fname, .to_camel_case(fname), fld$alias))
+              keys <- keys[!is.null(keys) & nzchar(keys)]
+              for (k in keys) alias_to_field[[k]] <- fld
+            }
+          }
+          for (ctrl_nm in names(qml_enums)) {
+            fld <- alias_to_field[[ctrl_nm]]
+            if (!is.null(fld) && length(fld$choices) > 0L) {
+              bad_vals <- setdiff(qml_enums[[ctrl_nm]], fld$choices)
+              if (length(bad_vals) > 0L) {
+                warnings <- c(warnings, sprintf(
+                  "%s.qml control '%s' emits value(s) [%s] not accepted by opt_enum choices [%s]",
+                  aname, ctrl_nm, paste(bad_vals, collapse = ", "), paste(fld$choices, collapse = ", ")
+                ))
+              }
+            }
+          }
         }
       }
     }

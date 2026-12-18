@@ -199,3 +199,75 @@ test_that("D11 single-pass token decoder decodes hex tokens safely and preserves
   expect_equal(decoded$spec$encoding$x$title, "Score (A+B)")
   expect_equal(decoded$spec$encoding$y$title, "Group")
 })
+
+test_that("jasp_factor_levels, jasp_safe_lookup, and jasp_slug_id / report ID hygiene work cleanly", {
+  # jasp_factor_levels preserves non-alphabetical factor levels and numeric sort
+  f <- factor(c("Zebra", "Alpha", NA), levels = c("Zebra", "Middle", "Alpha"))
+  expect_equal(jasp_factor_levels(f), c("Zebra", "Alpha"))
+  expect_equal(jasp_factor_levels(f, observed_only = FALSE), c("Zebra", "Middle", "Alpha"))
+  expect_equal(jasp_factor_levels(c(10, 2, 1, NA, 2)), c("1", "2", "10"))
+  expect_equal(jasp_factor_levels(c("b", "a", "c", NA)), c("a", "b", "c"))
+
+  # jasp_safe_lookup works on both named atomic vectors and named lists without OOB errors
+  vmap <- c(a = "Alpha", b = "Beta")
+  expect_equal(jasp_safe_lookup(vmap, "a"), "Alpha")
+  expect_equal(jasp_safe_lookup(vmap, "missing"), "missing")
+  expect_equal(jasp_safe_lookup(vmap, "missing", default = "Fallback"), "Fallback")
+  expect_equal(jasp_safe_lookup(list(x = 10, y = NULL), "x"), 10)
+  expect_equal(jasp_safe_lookup(list(x = 10, y = NULL), "y", default = 0), 0)
+  expect_equal(jasp_safe_lookup(NULL, "z"), "z")
+
+  # jasp_slug_id cleans D11 tokens deterministically & avoids collisions on stripped punctuation
+  expect_equal(jasp_slug_id("plots/qq_residuals"), "plots/qq_residuals")
+  tok_plain <- jaspNg:::.d11_encode_name("contNormal")
+  expect_equal(jasp_slug_id(paste0("qq_", tok_plain)), "qq_contNormal")
+
+  tok_pct <- jaspNg:::.d11_encode_name("My Score (%)")
+  tok_usd <- jaspNg:::.d11_encode_name("My Score ($)")
+  s_pct <- jasp_slug_id(paste0("tbl/", tok_pct))
+  s_usd <- jasp_slug_id(paste0("tbl/", tok_usd))
+  expect_true(startsWith(s_pct, "tbl/My_Score_") && !grepl("jasp_enc_hex_", s_pct, fixed = TRUE))
+  expect_true(startsWith(s_usd, "tbl/My_Score_") && !grepl("jasp_enc_hex_", s_usd, fixed = TRUE))
+  expect_false(identical(s_pct, s_usd))
+
+  # jasp_report auto-slugs node$id and expect_no_leaked_tokens enforces check_ids = TRUE
+  rep <- jasp_report()
+  p_node <- rep$pending(paste0("plot/", tok_plain), node_type = "plot")
+  expect_equal(p_node$id, "plot/contNormal")
+  rep$plot(paste0("plot/", tok_plain), "Plot", list(mark = "point", data = list(values = list())))
+  doc <- rep$to_document()
+  expect_equal(length(doc$nodes), 1L)
+  expect_equal(doc$nodes[[1L]]$id, "plot/contNormal")
+  expect_true(expect_no_leaked_tokens(doc, check_ids = TRUE))
+
+  bad_doc <- list(nodes = list(list(type = "text", id = paste0("bad/", tok_plain), content = "ok")))
+  expect_error(expect_no_leaked_tokens(bad_doc, check_ids = TRUE), "Leaked D11 token")
+  expect_true(expect_no_leaked_tokens(bad_doc, check_ids = FALSE))
+})
+
+test_that("jasp_check catches QML RadioButtonGroup / DropDown enum mismatches", {
+  td <- tempfile("jasp_check_enum_")
+  ui_dir <- file.path(td, "EnumMod")
+  dir.create(file.path(ui_dir, "qml"), recursive = TRUE)
+  dir.create(file.path(ui_dir, "icons"), recursive = TRUE)
+  writeLines('{"name":"EnumMod","version":"0.1.0","runtime":"r-ng","analyses":["Demo"]}',
+             file.path(ui_dir, "jasp-module.json"))
+  writeLines('Description { Analysis { title: "Demo"; func: "Demo" } }',
+             file.path(ui_dir, "Description.qml"))
+  writeLines(c(
+    'Form {',
+    '  RadioButtonGroup {',
+    '    name: "method"',
+    '    RadioButton { value: "enter"; label: "Enter" }',
+    '    RadioButton { value: "backward"; label: "Backward" }',
+    '  }',
+    '}'
+  ), file.path(ui_dir, "qml", "Demo.qml"))
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  opts <- jasp_options(method = opt_enum(c("forcedEntry", "backward"), default = "forcedEntry"))
+  an <- jasp_analysis(name = "Demo", options = opts, input_mode = "none") %jasp% function(opts) jasp_report()
+  mod <- jasp_module("EnumMod", version = "0.1.0", analyses = list(Demo = an), ui_dir = ui_dir)
+  warns <- jasp_check(mod, check_qml_options = TRUE)
+  expect_true(any(grepl("method.*enter.*forcedEntry", warns)))
+})

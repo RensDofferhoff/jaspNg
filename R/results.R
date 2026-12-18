@@ -406,7 +406,27 @@ jasp_report <- function(output_dir = NULL) {
     invisible(NULL)
   }
 
+  sanitize_node_ids <- function(node) {
+    if (!is.list(node)) return(node)
+    if (is.character(node$id) && length(node$id) == 1L && nzchar(node$id)) {
+      node$id <- jasp_slug_id(node$id)
+    }
+    if (identical(node$type, "table") && is.list(node$footnotes) && length(node$footnotes) > 0L) {
+      node$footnotes <- I(lapply(unclass(node$footnotes), function(fn) {
+        if (is.list(fn) && is.character(fn$id) && length(fn$id) == 1L && nzchar(fn$id)) {
+          fn$id <- jasp_slug_id(fn$id)
+        }
+        fn
+      }))
+    }
+    if (identical(node$type, "section") && is.list(node$children) && length(node$children) > 0L) {
+      node$children <- I(lapply(unclass(node$children), sanitize_node_ids))
+    }
+    node
+  }
+
   upsert <- function(node, emit = TRUE) {
+    node <- sanitize_node_ids(node)
     idx <- rep$.index_by_id[[node$id]]
     if (!is.null(idx)) {
       rep$.nodes[[idx]] <- node
@@ -439,7 +459,7 @@ jasp_report <- function(output_dir = NULL) {
       if (is.data.frame(rows)) {
         .df_to_records(rows)
       } else {
-        I(lapply(rows, function(r) {
+        I(lapply(unname(rows), function(r) {
           out <- lapply(r, .normalize_cell)
           out
         }))
@@ -464,11 +484,12 @@ jasp_report <- function(output_dir = NULL) {
                        width = 480L, height = 320L, data_ref = NULL, output_dir = NULL) {
     ctx <- jasp_current_context()
     eff_out <- output_dir %||% rep$.default_output_dir %||% (if (!is.null(ctx)) ctx$output_dir else NULL)
-    ext <- .externalize_vl_spec(spec_or_chart, plot_id = id, output_dir = eff_out)
+    clean_id <- jasp_slug_id(as.character(id)[1L])
+    ext <- .externalize_vl_spec(spec_or_chart, plot_id = clean_id, output_dir = eff_out)
     node <- list(
       type          = "plot",
       kind          = "vega_lite",
-      id            = as.character(id)[1L],
+      id            = clean_id,
       title         = as.character(title)[1L],
       status        = "complete",
       defaultWidth  = as.integer(width),
@@ -676,7 +697,7 @@ jasp_report <- function(output_dir = NULL) {
     }
 
     staging_dir <- resolve_staging_dir(output_dir)
-    safe_key <- .safe_file_token(key, fallback = "col", max_len = 48L)
+    safe_key <- .safe_file_token(jasp_slug_id(key), fallback = "col", max_len = 48L)
     rel_path <- paste0("_outputs/col_", safe_key, ".arrow")
     raw_bytes <- .write_staging_arrow_ipc(tbl, staging_dir, rel_path)
 
@@ -773,7 +794,7 @@ jasp_report <- function(output_dir = NULL) {
     norm_tbl <- do.call(arrow::arrow_table, c(norm_arrays, list(schema = sch)))
 
     staging_dir <- resolve_staging_dir(output_dir)
-    safe_key <- .safe_file_token(key, fallback = "dataset", max_len = 48L)
+    safe_key <- .safe_file_token(jasp_slug_id(key), fallback = "dataset", max_len = 48L)
     rel_path <- paste0("_outputs/ds_", safe_key, ".arrow")
     raw_bytes <- .write_staging_arrow_ipc(norm_tbl, staging_dir, rel_path)
 

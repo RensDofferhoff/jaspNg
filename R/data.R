@@ -40,6 +40,93 @@ decode_jasp_token <- function(value) {
   out
 }
 
+#' Replace embedded D11 `jasp_enc_hex_<hex>_end` tokens in a structural node ID with a clean,
+#' deterministic, path-safe ASCII slug.
+#'
+#' Plain IDs without D11 tokens are returned untouched. When a decoded column name contains
+#' characters outside `[A-Za-z0-9_-]`, a deterministic 6-hex BLAKE3 suffix of the original
+#' token is appended to prevent collisions.
+#' @export
+jasp_slug_id <- function(raw_id) {
+  if (!is.character(raw_id) || length(raw_id) == 0L) return(raw_id)
+  s <- as.character(raw_id)[1L]
+  if (is.na(s) || !nzchar(s) || !grepl(.TOKEN_PREFIX, s, fixed = TRUE)) return(s)
+
+  pat <- "jasp_enc_hex_((?:[0-9a-f]{2})+)_end(?:_(?:scale|nominal|ordinal))?"
+  m <- gregexpr(pat, s, perl = TRUE)[[1L]]
+  if (length(m) == 1L && m[1L] == -1L) return(s)
+  lens <- attr(m, "match.length")
+  matches <- regmatches(s, list(m))[[1L]]
+
+  repls <- vapply(matches, function(full) {
+    decoded <- decode_jasp_token(full)
+    if (is.null(decoded)) return(full)
+    cleaned <- gsub("[^A-Za-z0-9_\\-]+", "_", decoded, perl = TRUE)
+    cleaned <- gsub("^_+|_+$", "", cleaned, perl = TRUE)
+    digest <- substr(jasp_blake3(charToRaw(full)), 1L, 6L)
+    if (grepl(.TOKEN_PREFIX, cleaned, fixed = TRUE)) return(paste0("col_", digest))
+    if (identical(cleaned, decoded) && nzchar(cleaned)) return(cleaned)
+    if (nzchar(cleaned)) paste0(cleaned, "_", digest) else paste0("col_", digest)
+  }, character(1L), USE.NAMES = FALSE)
+
+  out <- character(2L * length(m) + 1L)
+  pos <- 1L
+  k <- 1L
+  for (i in seq_along(m)) {
+    start_i <- m[i]
+    if (start_i > pos) {
+      out[k] <- substr(s, pos, start_i - 1L)
+      k <- k + 1L
+    }
+    out[k] <- repls[i]
+    k <- k + 1L
+    pos <- start_i + lens[i]
+  }
+  if (pos <= nchar(s)) out[k] <- substr(s, pos, nchar(s))
+  paste0(out, collapse = "")
+}
+
+#' Return canonical JASP factor level order for a vector or factor.
+#'
+#' Preserves `levels(x)` for factors/ordered factors (including Arrow Dictionary columns),
+#' sorts numeric/logical vectors in ascending numeric order, and falls back to alphabetical
+#' order for plain character vectors.
+#' @export
+jasp_factor_levels <- function(x, observed_only = TRUE) {
+  if (is.null(x) || length(x) == 0L) return(character(0))
+  if (is.factor(x)) {
+    lvls <- levels(x)
+    if (!isTRUE(observed_only)) return(lvls)
+    obs <- unique(as.character(x[!is.na(x)]))
+    return(lvls[lvls %in% obs])
+  }
+  clean <- x[!is.na(x)]
+  if (length(clean) == 0L) return(character(0))
+  if (is.numeric(clean) || is.integer(clean) || is.logical(clean)) {
+    return(as.character(sort(unique(clean))))
+  }
+  sort(unique(as.character(clean)))
+}
+
+#' Safe named lookup across both named atomic vectors and named lists.
+#'
+#' Avoids R's `'subscript out of bounds'` error when indexing atomic vectors with `[[`
+#' on missing keys, returning `default` whenever `key` is missing, `NULL`, or `NA`.
+#' @export
+jasp_safe_lookup <- function(map, key, default = key) {
+  if (is.null(map) || length(map) == 0L || is.null(key) || length(key) == 0L) {
+    return(default)
+  }
+  k <- as.character(key)[1L]
+  if (is.na(k)) return(default)
+  nms <- names(map)
+  if (is.null(nms)) return(default)
+  idx <- match(k, nms)
+  if (is.na(idx)) return(default)
+  val <- map[[idx]]
+  if (is.null(val) || (is.atomic(val) && length(val) == 1L && is.na(val))) default else val
+}
+
 .escape_regex <- function(x) {
   gsub("([.\\^$|()*+?{\\[\\]\\\\])", "\\\\\\1", x, perl = TRUE)
 }

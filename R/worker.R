@@ -285,8 +285,9 @@ execute_work_item <- function(work, modules, poll_cancel = NULL,
   }
 
   resolved_datasets <- list()
-  decode_err <- function(msg) {
-    out <- as.character(msg)[1L]
+  decode_err <- function(msg, fallback = "Analysis error.") {
+    out <- if (is.null(msg) || length(msg) == 0L) "" else paste(as.character(msg), collapse = " ")
+    if (is.na(out) || !nzchar(trimws(out))) out <- fallback
     for (ds in resolved_datasets) out <- ds$decode_text(out)
     out
   }

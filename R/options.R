@@ -16,8 +16,10 @@
 #' Raise a structured validation error mapped to terminal `status = "validationError"`.
 #' @export
 jasp_validation_error <- function(message) {
+  msg <- if (is.null(message) || length(message) == 0L) "" else paste(as.character(message), collapse = " ")
+  if (is.na(msg) || !nzchar(trimws(msg))) msg <- "Invalid option value."
   stop(structure(
-    list(message = as.character(message)[1L]),
+    list(message = msg),
     class = c("jasp_validation_error", "error", "condition")
   ))
 }
@@ -112,12 +114,27 @@ jasp_options <- function(...) {
   structure(list(fields = fields), class = "jasp_options_schema")
 }
 
+.is_qml_wrapper <- function(val) {
+  if (!is.list(val) || is.data.frame(val)) return(FALSE)
+  nms <- names(val)
+  if (is.null(nms) || length(nms) == 0L) return(FALSE)
+  ("value" %in% nms) &&
+    any(c("types", "optionKey") %in% nms) &&
+    all(nms %in% c("value", "types", "optionKey"))
+}
+
 .unwrap_qml <- function(val) {
-  if (is.list(val) && !is.null(names(val)) && ("value" %in% names(val)) &&
-      any(c("types", "optionKey") %in% names(val))) {
-    return(val$value)
-  }
+  if (.is_qml_wrapper(val)) return(val$value)
   val
+}
+
+.unwrap_qml_deep <- function(val) {
+  val <- .unwrap_qml(val)
+  if (!is.list(val) || is.data.frame(val)) return(val)
+  nms <- names(val)
+  out <- lapply(val, .unwrap_qml_deep)
+  if (!is.null(nms)) names(out) <- nms
+  out
 }
 
 .coerce_opt_value <- function(name, field, raw) {
@@ -223,14 +240,14 @@ jasp_options <- function(...) {
   }
 
   if (kind == "list") {
-    lst <- if (is.list(raw)) raw else as.list(raw)
+    lst <- if (is.list(raw)) .unwrap_qml_deep(raw) else as.list(raw)
     if (!is.null(field$item_schema) && inherits(field$item_schema, "jasp_options_schema")) {
       lst <- lapply(lst, function(el) validate_jasp_options(field$item_schema, el))
     }
     return(lst)
   }
 
-  raw
+  .unwrap_qml_deep(raw)
 }
 
 #' Validate and normalize a raw options list against a `jasp_options_schema`.

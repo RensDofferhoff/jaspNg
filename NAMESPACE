@@ -14,6 +14,9 @@ export(jasp_strip_model_env)
 
 # Data handles & D11 decoding
 export(decode_jasp_token)
+export(jasp_slug_id)
+export(jasp_factor_levels)
+export(jasp_safe_lookup)
 export(jasp_dataset)
 export(jasp_dataset_view)
 export(jasp_dataset_from_df)
