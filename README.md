@@ -8,9 +8,8 @@ Next-generation R Analysis SDK, implicit-DAG content-addressed step cache (Salsa
   - Typed QML option schemas (`jasp_options()`, `opt_var()`, `opt_vars()`, `opt_bool()`, `opt_enum()`, `opt_number()`, `opt_int()`, `opt_list()`, with automatic `{types, value}` envelope unwrapping).
   - Declarative `jasp_report()` (`table()`, `plot()`, `custom_plot()`, `callout()`, `optional()`, `output_column()`, `output_dataset()`, automatic Arrow IPC plot sidecars >3,000 rows, strict RFC 8259 JSON hygiene, and D11 column-token decoding).
   - `jasp_check()` static QML-vs-options verifier, `jasp_test_run()` test harness, and `attach_dev_session()` interactive RStudio/Positron developer attacher.
+- **[`docs/QUICKSTART.md`](docs/QUICKSTART.md):** 10-minute R NG SDK Quickstart (complete analysis, `jaspGraphsNg` plotting, testing & live-attach walkthrough).
 - **[`runner/runner_ng.R`](runner/runner_ng.R):** Production R NG worker entrypoint invoked by `jasp-orchestrator` for `"analysis_ng"` work.
-- **[`docs/ng-runner-sdk-spec.md`](docs/ng-runner-sdk-spec.md):** Language-agnostic NG Runner / SDK specification.
-- **[`docs/r-ng-runner-sdk-design.md`](docs/r-ng-runner-sdk-design.md):** R NG SDK architecture & design document.
 
 ## Installation
 
