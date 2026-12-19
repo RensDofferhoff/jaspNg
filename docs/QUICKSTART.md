@@ -184,6 +184,35 @@ MODULE <- jaspNg::jasp_module(
 }
 ```
 
+### Controlling Cache Granularity: Loop Outside `jasp_step()`
+
+`jasp_step()` caches each individual call by `BLAKE3(function, arguments)` with **no call-order index in the key** and **O(1) `STEP_REF:` tracking** for upstream step outputs. You choose which computations cache together vs. independently simply by where you place the `jasp_step()` boundary:
+
+```r
+fit_shared_model <- jaspNg::jasp_step(cache = "auto") %jasp% function(view, outcome, predictors) {
+  ... # cached once as a shared upstream unit (call jasp_strip_model_env() on lm/glm fits)
+}
+
+compute_item_emm <- jaspNg::jasp_step(cache = "auto") %jasp% function(fit, var, sd_factor) {
+  ... # keyed by (STEP_REF(fit), var, sd_factor) — order-independent!
+}
+
+MyAnalysis <- jaspNg::jasp_analysis("MyAnalysis", options = MyOptions) %jasp% function(data, opts) {
+  fit <- fit_shared_model(data$select(c(opts$outcome, opts$predictors)), opts$outcome, opts$predictors)
+
+  # Loop OUTSIDE the step so reordering/removing/adding selected variables
+  # or editing one Plot Builder tab never recomputes untouched items:
+  results <- lapply(opts$selectedVariables, function(v) {
+    compute_item_emm(fit, v, opts$sdFactor)
+  })
+  ...
+}
+```
+
+- **Selected variables / contrasts:** Reordering `[A, B]` → `[B, A]` or removing `B` hits 100% cache on untouched items; adding `C` computes only `C` (no manual `jaspState` sub-caching needed).
+- **Multi-tab UIs (e.g. Plot Builder):** Declare `plot_tabs = opt_list(item_schema = jasp_options(...))` and loop over `opts$plot_tabs` *outside* a per-tab `jasp_step(data$select(tab_cols), tab)`. Editing Tab 2 never recomputes Tab 1, and Salsa Mode B tracks only the fields read inside *that* tab — automatically ignoring unread UI-only fields like auto-numbered `"Plot 1"`/`"Plot 2"` tab titles.
+- **Avoid monolithic steps:** Passing the whole `opts` object into a single `jasp_step()` that loops internally tracks `opts$selectedVariables` / `opts$plot_tabs` at the top-level list field, invalidating the whole step on any reorder or edit. Always loop outside the step and pass each element in.
+
 ---
 
 ## 4. How Plotting Works (`jaspGraphsNg` + `@jasp/results-ui`)

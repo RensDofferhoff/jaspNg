@@ -9,7 +9,20 @@ Next-generation R Analysis SDK, implicit-DAG content-addressed step cache (Salsa
   - Declarative `jasp_report()` (`table()`, `plot()`, `custom_plot()`, `callout()`, `optional()`, `output_column()`, `output_dataset()`, automatic Arrow IPC plot sidecars >3,000 rows, strict RFC 8259 JSON hygiene, and D11 column-token decoding).
   - `jasp_check()` static QML-vs-options verifier, `jasp_test_run()` test harness, and `attach_dev_session()` interactive RStudio/Positron developer attacher.
 - **[`docs/QUICKSTART.md`](docs/QUICKSTART.md):** 10-minute R NG SDK Quickstart (complete analysis, `jaspGraphsNg` plotting, testing & live-attach walkthrough).
+- **[`AGENTS.md`](AGENTS.md):** Agent & contributor invariants, step-caching granularity rules, and verification commands.
 - **[`runner/runner_ng.R`](runner/runner_ng.R):** Production R NG worker entrypoint invoked by `jasp-orchestrator` for `"analysis_ng"` work.
+
+## Step Caching & Granularity (CAS)
+
+`jasp_step(cache = "auto")` does **not** track coarse UI containers or option-tree layout — it content-addresses each individual function call by `BLAKE3(function, arguments)` (persisting results to `jasp_local_disk_cas` when `cache = "always"` or when `cache = "auto"` takes `>= 15 ms`).
+
+- **Call order is not in the cache key**, and upstream step outputs passed downstream propagate in O(1) via `STEP_REF:` (`jasp_sexp_addr`) without re-hashing the object.
+- **Caching granularity is controlled purely by where you place the `jasp_step()` boundary.**
+- **Loop outside the step for independent items** (e.g. per-variable tables/EMMs in a selected-variables box, or per-tab plots in a tabbed Plot Builder):
+  - Put shared upstream work (such as fitting a model) in one `jasp_step()`, then loop *outside* a per-item `jasp_step(fit, item, ...)` for each variable/tab.
+  - Reordering or removing items hits 100% cache on untouched items; adding or editing one item recomputes only that item (no manual `jaspState` sub-caching needed).
+  - Pass a per-item column projection (`data$select(item_cols)`) instead of the full dataset so unrelated column edits don't invalidate unaffected items.
+- **Salsa Mode B note:** Passing a `jasp_options` object into a `jasp_step()` tracks reads at the **top-level field name** (e.g. `opts$selectedVariables`, `opts$plotTabs`), not individual list elements. Don't put a loop over a list/tab option *inside* a single monolithic `jasp_step(function(fit, opts) ...)`. Instead, loop outside the step and pass each element in — for structured lists/tabs, declare `opt_list(item_schema = jasp_options(...))` so each individual tab is its own Salsa-tracked `jasp_options` object (automatically ignoring unread UI-only fields like auto-numbered `"Plot 1"`/`"Plot 2"` tab labels!).
 
 ## Installation
 
