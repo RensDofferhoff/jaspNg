@@ -608,9 +608,17 @@ run_worker <- function(control_url = NULL,
       # Arm non-blocking two-plane abort watcher (`nanonext::recv_aio`)!
       ab_state <- new.env(parent = emptyenv())
       ab_state$hit <- FALSE
+      ab_state$pipe_closed <- FALSE
       ab_state$aio <- tryCatch(nanonext::recv_aio(sock, mode = "raw"), error = function(e) NULL)
 
       poll_abort <- function() {
+        # Check whether the orchestrator pipe closed mid-analysis (`pipe_notify` incremented `cv`).
+        if (!isTRUE(ab_state$pipe_closed) && nanonext::cv_value(cv) > 0L) {
+          ab_state$pipe_closed <- TRUE
+          ab_state$hit <- TRUE
+          cat(sprintf("%s orchestrator pipe closed mid-work (work_id=%s); aborting\n", log_prefix, work_id))
+          return(TRUE)
+        }
         ra_ab <- ab_state$aio
         if (!is.null(ra_ab) && !.aio_pending(ra_ab)) {
           ab_state$aio <- NULL
@@ -624,6 +632,9 @@ run_worker <- function(control_url = NULL,
               # Re-arm if it was a stale abort for another work
               ab_state$aio <- tryCatch(nanonext::recv_aio(sock, mode = "raw"), error = function(e) NULL)
             }
+          } else {
+            ab_state$pipe_closed <- TRUE
+            ab_state$hit <- TRUE
           }
         }
         isTRUE(ab_state$hit)
@@ -683,6 +694,10 @@ run_worker <- function(control_url = NULL,
       if (!is.null(ab_state$aio)) {
         try(nanonext::stop_aio(ab_state$aio), silent = TRUE)
         ab_state$aio <- NULL
+      }
+      if (isTRUE(ab_state$pipe_closed) || nanonext::cv_value(cv) > 0L) {
+        cat(sprintf("%s orchestrator disconnected during work_id=%s; detaching\n", log_prefix, work_id))
+        break
       }
       if (isTRUE(ab_state$hit) && !identical(out$status, "aborted")) {
         out$status <- "aborted"
