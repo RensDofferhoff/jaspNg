@@ -25,7 +25,8 @@ jasp_validation_error <- function(message) {
 }
 
 .make_opt_field <- function(kind, default = NULL, required = FALSE, alias = NULL,
-                            min = NULL, max = NULL, choices = NULL, item_schema = NULL) {
+                            min = NULL, max = NULL, choices = NULL, item_schema = NULL,
+                            allow_inf = FALSE) {
   structure(
     list(
       kind        = kind,
@@ -35,7 +36,8 @@ jasp_validation_error <- function(message) {
       min         = min,
       max         = max,
       choices     = choices,
-      item_schema = item_schema
+      item_schema = item_schema,
+      allow_inf   = isTRUE(allow_inf)
     ),
     class = "jasp_opt_field"
   )
@@ -49,6 +51,18 @@ opt_string <- function(default = "", required = FALSE, alias = NULL) {
 #' @export
 opt_number <- function(default = 0.0, required = FALSE, alias = NULL, min = NULL, max = NULL) {
   .make_opt_field("number", default = default, required = required, alias = alias, min = min, max = max)
+}
+
+#' @export
+opt_formula <- function(default = 0.0, required = FALSE, alias = NULL,
+                        min = NULL, max = NULL, allow_inf = FALSE) {
+  default_num <- if (is.null(default)) {
+    NULL
+  } else {
+    jasp_parse_formula_num(default, default = NA_real_, name = "default", allow_inf = isTRUE(allow_inf))
+  }
+  .make_opt_field("formula", default = default_num, required = required, alias = alias,
+                  min = min, max = max, allow_inf = isTRUE(allow_inf))
 }
 
 #' @export
@@ -200,6 +214,18 @@ jasp_options <- function(...) {
     if (length(raw) == 0L) return(field$default)
     v <- suppressWarnings(as.numeric(raw[1L]))
     if (is.na(v)) jasp_validation_error(sprintf("Option '%s' must be numeric.", name))
+    if (!is.null(field$min) && v < field$min) {
+      jasp_validation_error(sprintf("Option '%s' (%g) must be >= %g.", name, v, field$min))
+    }
+    if (!is.null(field$max) && v > field$max) {
+      jasp_validation_error(sprintf("Option '%s' (%g) must be <= %g.", name, v, field$max))
+    }
+    return(v)
+  }
+
+  if (kind == "formula") {
+    v <- jasp_parse_formula_num(raw, default = field$default, name = name, allow_inf = isTRUE(field$allow_inf))
+    if (is.na(v)) jasp_validation_error(sprintf("Option '%s' must evaluate to a number.", name))
     if (!is.null(field$min) && v < field$min) {
       jasp_validation_error(sprintf("Option '%s' (%g) must be >= %g.", name, v, field$min))
     }
