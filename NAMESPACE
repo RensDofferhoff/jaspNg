@@ -71,11 +71,19 @@ export(jasp_col)
 export(jasp_footnote)
 export(jasp_to_json)
 
+# Custom plot recipes (generalized, closure-free JSON + Arrow)
+export(jasp_plot_param)
+export(jasp_plot_recipe)
+export(jasp_plot_render_context)
+export(jasp_get_registered_plot_recipe)
+export(jasp_render_saved_plot_recipe)
+
 # Module registry & discovery
 export(jasp_module)
 export(jasp_pkg_ui_dir)
 export(jasp_bind_package_metadata)
 export(jasp_module_get_analysis)
+export(jasp_module_get_plot_recipe)
 export(jasp_discover_modules)
 
 S3method("$", jasp_module)
@@ -87,6 +95,7 @@ export(normalize_nng_url)
 export(resolve_channel_url)
 export(discover_worker_url)
 export(execute_work_item)
+export(execute_plot_render_item)
 export(run_worker)
 export(attach_dev_session)
 

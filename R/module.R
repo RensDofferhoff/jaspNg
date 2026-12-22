@@ -66,16 +66,39 @@ jasp_bind_package_metadata <- function(env, pkg_name) {
         if (is.null(meta$limit_id)) meta$limit_id <- sym
         if (is.null(meta$title))    meta$title    <- tools::toTitleCase(gsub("_", " ", sym, fixed = TRUE))
       }
+    } else if (inherits(obj, "jasp_plot_recipe")) {
+      .plot_recipe_registry[[obj$name]] <- obj
     }
   }
   invisible(NULL)
+}
+
+.normalize_r_plot_recipes <- function(raw) {
+  out <- list()
+  if (is.null(raw) || length(raw) == 0L) return(out)
+  nms <- names(raw)
+  for (i in seq_along(raw)) {
+    obj <- raw[[i]]
+    nm <- if (!is.null(nms) && nzchar(nms[i])) nms[i] else NULL
+    if (inherits(obj, "jasp_plot_recipe")) {
+      key <- nm %||% obj$name
+      out[[key]] <- obj
+      .plot_recipe_registry[[key]] <- obj
+    } else if (is.function(obj) && !is.null(nm)) {
+      rec <- jasp_plot_recipe(nm, fn = obj)
+      out[[nm]] <- rec
+    } else {
+      stop("jasp_module() `plot_recipes` entries must be jasp_plot_recipe() objects.", call. = FALSE)
+    }
+  }
+  out
 }
 
 #' Declare a JASP R NG module descriptor.
 #' `ui_dir` defaults to `"auto"` (lazily resolved via `jasp_pkg_ui_dir(name)` at runtime so
 #' installed packages and `.JASPModule` bundles never bake build-time paths into `.rdb`!).
 #' @export
-jasp_module <- function(name, version, analyses = list(), ui_dir = "auto", namespace = NULL) {
+jasp_module <- function(name, version, analyses = list(), plot_recipes = list(), ui_dir = "auto", namespace = NULL) {
   if (!is.character(name) || length(name) != 1L || !nzchar(trimws(name))) {
     stop("jasp_module() requires a non-empty string `name`.", call. = FALSE)
   }
@@ -97,6 +120,7 @@ jasp_module <- function(name, version, analyses = list(), ui_dir = "auto", names
       name          = name,
       version       = as.character(version)[1L],
       analyses      = analyses,
+      plot_recipes  = .normalize_r_plot_recipes(plot_recipes),
       .ui_dir_spec  = ui_dir %||% "auto"
     ),
     class = "jasp_module"
@@ -128,6 +152,17 @@ jasp_module_get_analysis <- function(mod, analysis_name) {
          call. = FALSE)
   }
   fn
+}
+
+#' Look up a custom plot recipe inside a `jasp_module` (falling back to package registry).
+#' @export
+jasp_module_get_plot_recipe <- function(mod, recipe_name) {
+  if (!is.null(mod$plot_recipes) && !is.null(mod$plot_recipes[[recipe_name]])) {
+    return(mod$plot_recipes[[recipe_name]])
+  }
+  rec <- jasp_get_registered_plot_recipe(recipe_name)
+  if (!is.null(rec)) return(rec)
+  stop(sprintf("Plot recipe '%s' not found in module '%s'.", recipe_name, mod$name), call. = FALSE)
 }
 
 .load_r_ng_module_pkg <- function(pkg_name) {

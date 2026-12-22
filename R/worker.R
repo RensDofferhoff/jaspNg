@@ -236,6 +236,79 @@ discover_worker_url <- function(orch_root = NULL) {
   invisible(NULL)
 }
 
+#' Execute a single orchestrator `kind: "plot_render"` work envelope in-process.
+#' @export
+execute_plot_render_item <- function(work, modules) {
+  payload <- work$payload %||% list()
+  mod_name <- as.character(payload$module %||% "")
+  req_ver <- as.character(payload$module_version %||% "")
+  node_id <- as.character(payload$node_id %||% "")
+  recipe_name <- as.character(payload$recipe %||% "")
+  recipe_key <- as.character(payload$recipe_key %||% "")
+  args_ref <- as.character(payload$args_ref %||% "")
+  data_refs <- if (is.list(payload$data_refs)) payload$data_refs else NULL
+  fmt <- tolower(trimws(as.character(payload$format %||% "svg")[1L]))
+  width <- max(64L, as.integer(payload$width %||% 480L))
+  height <- max(64L, as.integer(payload$height %||% 320L))
+  dpi <- max(72L, as.integer(payload$dpi %||% 96L))
+  theme <- if (is.list(payload$theme)) payload$theme else NULL
+  params <- if (is.list(payload$params)) payload$params else NULL
+  output_dir <- as.character(work$output_dir %||% "")
+
+  mod <- modules[[mod_name]]
+  if (is.null(mod)) {
+    return(list(
+      status         = "fatalError",
+      payload        = list(node_id = node_id, error = sprintf("R NG module '%s' is not loaded in this worker.", mod_name)),
+      module_version = req_ver
+    ))
+  }
+  if (!nzchar(output_dir)) {
+    return(list(
+      status         = "fatalError",
+      payload        = list(node_id = node_id, error = "plot_render work missing output_dir."),
+      module_version = mod$version
+    ))
+  }
+
+  tryCatch({
+    rec_def <- jasp_module_get_plot_recipe(mod, recipe_name)
+    out <- jasp_render_saved_plot_recipe(
+      rec_def,
+      output_dir = output_dir,
+      recipe_key = recipe_key,
+      args_ref   = args_ref,
+      data_refs  = data_refs,
+      format     = fmt,
+      width      = width,
+      height     = height,
+      dpi        = dpi,
+      theme      = theme,
+      params     = params
+    )
+    list(
+      status         = "complete",
+      payload        = list(
+        node_id = node_id,
+        asset   = out$asset,
+        format  = fmt,
+        width   = width,
+        height  = height,
+        dpi     = dpi
+      ),
+      module_version = mod$version
+    )
+  }, error = function(e) {
+    cat(sprintf("[r-ng-worker] plot_render error in %s::%s: %s\n",
+                mod_name, recipe_name, conditionMessage(e)), file = stderr())
+    list(
+      status         = "fatalError",
+      payload        = list(node_id = node_id, error = conditionMessage(e)),
+      module_version = mod$version
+    )
+  })
+}
+
 #' Execute a single orchestrator `work` envelope in-process (callable from tests or `run_worker()`).
 #' @export
 execute_work_item <- function(work, modules, poll_cancel = NULL,
@@ -601,6 +674,35 @@ run_worker <- function(control_url = NULL,
       revision <- as.integer(work$revision %||% 0L)
       session_id <- as.character(work$session_id %||% "")
       reply_to <- work$id
+      work_kind <- as.character(work$kind %||% "analysis_ng")
+
+      if (identical(work_kind, "plot_render")) {
+        rname <- as.character((work$payload %||% list())$recipe %||% "?")
+        t0 <- proc.time()[["elapsed"]]
+        pr_out <- execute_plot_render_item(work, all_modules)
+        term_pr <- list(
+          v              = 1L,
+          id             = next_id("rng-pr"),
+          reply_to       = reply_to,
+          session_id     = session_id,
+          type           = "result",
+          work_id        = work_id,
+          revision       = revision,
+          status         = pr_out$status,
+          kind           = "plot_render",
+          module_version = pr_out$module_version,
+          payload        = pr_out$payload
+        )
+        if (!identical(pr_out$status, "complete") && !is.null(pr_out$payload$error)) {
+          term_pr$message <- as.character(pr_out$payload$error)[1L]
+        }
+        nanonext::send(sock, pack_frame(term_pr), mode = "raw", block = 5000L)
+        dt_ms <- (proc.time()[["elapsed"]] - t0) * 1000.0
+        cat(sprintf("%s -> plot_render work_id=%s recipe=%s status=%s (%.1f ms)\n",
+                    log_prefix, work_id, rname, pr_out$status, dt_ms))
+        next
+      }
+
       aname <- as.character((work$payload %||% list())$analysis %||% "?")
       cat(sprintf("%s <- work work_id=%s rev=%d analysis=%s\n", log_prefix, work_id, revision, aname))
       t0 <- proc.time()[["elapsed"]]

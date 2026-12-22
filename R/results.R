@@ -503,21 +503,96 @@ jasp_report <- function(output_dir = NULL) {
     upsert(node)
   }
 
-  rep$custom_plot <- function(id, title, asset, recipe_key = NULL, editable = FALSE,
-                              caption = NULL, width = 480L, height = 320L) {
+  rep$custom_plot <- function(id,
+                              title,
+                              asset = NULL,
+                              recipe = NULL,
+                              args = NULL,
+                              data = NULL,
+                              format = NULL,
+                              resizable = NULL,
+                              lock_aspect_ratio = NULL,
+                              recipe_key = NULL,
+                              editable = NULL,
+                              caption = NULL,
+                              width = 480L,
+                              height = 320L,
+                              dpi = NULL,
+                              output_dir = NULL) {
+    clean_id <- jasp_slug_id(as.character(id)[1L])
+    recipe_spec <- NULL
+    resolved_fmt <- NULL
+    resolved_asset <- asset
+    resolved_dpi <- if (!is.null(dpi)) as.integer(dpi) else NULL
+    resolved_key <- recipe_key
+
+    if (!is.null(recipe)) {
+      rec_def <- if (inherits(recipe, "jasp_plot_recipe")) {
+        recipe
+      } else {
+        jasp_get_registered_plot_recipe(as.character(recipe)[1L])
+      }
+      if (is.null(rec_def)) {
+        stop(sprintf(
+          "Plot recipe '%s' is not registered (declare it with jaspNg::jasp_plot_recipe('%s', ...)).",
+          as.character(recipe)[1L], as.character(recipe)[1L]
+        ), call. = FALSE)
+      }
+      ctx <- jasp_current_context()
+      eff_out <- output_dir %||% rep$.default_output_dir %||% (if (!is.null(ctx)) ctx$output_dir else NULL)
+      if (is.null(eff_out) || !nzchar(eff_out)) {
+        eff_out <- tempfile("jasp-custom-plot-")
+        rep$.default_output_dir <- eff_out
+      }
+      rendered <- .persist_and_render_initial_recipe(
+        rec_def,
+        output_dir        = eff_out,
+        args              = args,
+        data              = data,
+        format_override   = format,
+        width             = width,
+        height            = height,
+        dpi               = dpi,
+        resizable         = resizable,
+        lock_aspect_ratio = lock_aspect_ratio
+      )
+      resolved_fmt <- rendered$format
+      resolved_asset <- rendered$asset
+      resolved_dpi <- rendered$dpi
+      recipe_spec <- rendered$recipe
+      resolved_key <- recipe_spec$key
+      eff_editable <- if (is.null(editable)) TRUE else isTRUE(editable)
+    } else {
+      if (is.null(resolved_asset) || !nzchar(as.character(resolved_asset)[1L])) {
+        stop("report$custom_plot() requires either `recipe` or `asset`.", call. = FALSE)
+      }
+      resolved_asset <- as.character(resolved_asset)[1L]
+      resolved_fmt <- if (!is.null(format) && nzchar(as.character(format)[1L])) {
+        tolower(trimws(as.character(format)[1L]))
+      } else if (endsWith(tolower(resolved_asset), ".png")) {
+        "png"
+      } else {
+        "svg"
+      }
+      eff_editable <- isTRUE(editable)
+    }
+
     node <- list(
       type          = "plot",
       kind          = "custom",
-      id            = as.character(id)[1L],
+      id            = clean_id,
       title         = as.character(title)[1L],
       status        = "complete",
+      format        = resolved_fmt,
       defaultWidth  = as.integer(width),
       defaultHeight = as.integer(height),
-      asset         = as.character(asset)[1L],
-      editable      = isTRUE(editable)
+      asset         = resolved_asset,
+      editable      = eff_editable
     )
+    if (!is.null(resolved_dpi)) node$defaultDpi <- as.integer(resolved_dpi)
     if (!is.null(caption)) node$caption <- as.character(caption)[1L]
-    if (!is.null(recipe_key)) node$recipeKey <- as.character(recipe_key)[1L]
+    if (!is.null(recipe_spec)) node$recipe <- recipe_spec
+    if (!is.null(resolved_key)) node$recipeKey <- as.character(resolved_key)[1L]
     upsert(node)
   }
 

@@ -9,6 +9,7 @@
 
 .RESULT_STRUCTURAL_KEYS <- c(
   "id", "key", "col", "field", "dataRef", "rowsRef", "asset", "recipeKey",
+  "recipe", "argsRef", "dataRefs", "format", "name",
   "schemaVersion", "type", "kind", "status", "stepId", "metric", "url",
   "outputKey", "targetDatasetId", "output_key", "dataset_id", "token"
 )
