@@ -2,6 +2,7 @@
 # av2/ds2/Feather support, and schema-gated D11 token decoding.
 
 .VIEW_CAST_SUFFIXES <- c("_scale", "_nominal", "_ordinal")
+.VALID_VIEW_CASTS <- c("scale", "nominal", "ordinal")
 .TOKEN_PREFIX <- "jasp_enc_hex_"
 .TOKEN_SUFFIX <- "_end"
 .VIEW_FORMAT_VERSION <- "av2"
@@ -381,6 +382,7 @@ jasp_safe_lookup <- function(map, key, default = key) {
   alias <- list()
   token_aliases <- list()
   display_aliases <- list()
+  cast_aliases <- list()
   token_to_display <- list()
   for (tk in names(token_map)) {
     dv <- token_map[[tk]]
@@ -403,26 +405,49 @@ jasp_safe_lookup <- function(map, key, default = key) {
     ordered_fields[i] <- phys
     alias[[phys]] <- phys
 
+    raw_cast <- entry[["as"]]
+    cast_as <- if (is.character(raw_cast) && length(raw_cast) == 1L && raw_cast %in% .VALID_VIEW_CASTS) {
+      raw_cast
+    } else {
+      NULL
+    }
+    if (is.null(cast_as)) {
+      for (suf in .VIEW_CAST_SUFFIXES) {
+        if (endsWith(phys, suf)) {
+          cast_as <- substring(suf, 2L)
+          break
+        }
+      }
+    }
+
     tok <- entry$token
-    if (is.character(tok) && length(tok) == 1L && nzchar(tok)) {
-      disp <- token_map[[tok]]
+    base_tok <- if (is.character(tok) && length(tok) == 1L && nzchar(tok)) tok else NULL
+    if (is.null(base_tok)) {
+      for (suf in .VIEW_CAST_SUFFIXES) {
+        if (endsWith(phys, suf)) {
+          cand <- substr(phys, 1L, nchar(phys) - nchar(suf))
+          if (length(token_map) == 0L || !is.null(token_map[[cand]])) {
+            base_tok <- cand
+          }
+          break
+        }
+      }
+    }
+
+    if (!is.null(base_tok)) {
+      disp <- token_map[[base_tok]]
       if (!is.null(disp) && nzchar(disp)) {
         if (is.null(display_aliases[[disp]])) display_aliases[[disp]] <- phys
         token_to_display[[phys]] <- disp
-      }
-      if (is.null(token_aliases[[tok]])) token_aliases[[tok]] <- phys
-    } else if (length(token_map) > 0L) {
-      for (suf in .VIEW_CAST_SUFFIXES) {
-        if (endsWith(phys, suf)) {
-          t_base <- substr(phys, 1L, nchar(phys) - nchar(suf))
-          disp <- token_map[[t_base]]
-          if (!is.null(disp) && nzchar(disp)) {
-            if (is.null(display_aliases[[disp]])) display_aliases[[disp]] <- phys
-            token_to_display[[phys]] <- disp
-          }
-          if (is.null(token_aliases[[t_base]])) token_aliases[[t_base]] <- phys
-          break
+        if (!is.null(cast_as)) {
+          if (is.null(cast_aliases[[disp]])) cast_aliases[[disp]] <- list()
+          if (is.null(cast_aliases[[disp]][[cast_as]])) cast_aliases[[disp]][[cast_as]] <- phys
         }
+      }
+      if (is.null(token_aliases[[base_tok]])) token_aliases[[base_tok]] <- phys
+      if (!is.null(cast_as)) {
+        if (is.null(cast_aliases[[base_tok]])) cast_aliases[[base_tok]] <- list()
+        cast_aliases[[base_tok]][[cast_as]] <- phys
       }
     }
   }
@@ -497,7 +522,8 @@ jasp_safe_lookup <- function(map, key, default = key) {
     base_row_path = base_row_path,
     num_rows = num_rows,
     base_rows = base_rows,
-    base_row_rev = base_row_rev
+    base_row_rev = base_row_rev,
+    cast_aliases = cast_aliases
   )
 }
 
@@ -634,13 +660,15 @@ jasp_safe_lookup <- function(map, key, default = key) {
                               col_hashes, column_aliases, token_to_display,
                               base_row_column, column_paths, column_blob_cols,
                               ordered_fields, base_row_path,
-                              num_rows, base_rows, base_row_rev) {
+                              num_rows, base_rows, base_row_rev,
+                              cast_aliases = list()) {
   fp <- new.env(parent = emptyenv())
   fp$dataset_id <- dataset_id
   fp$row_structure_hash <- row_structure_hash
   fp$filter_hash <- filter_hash
   fp$col_hashes <- col_hashes
   fp$column_aliases <- column_aliases
+  fp$cast_aliases <- cast_aliases
   fp$token_to_display <- token_to_display
   fp$base_row_column <- base_row_column
   fp$column_paths <- column_paths
@@ -655,6 +683,15 @@ jasp_safe_lookup <- function(map, key, default = key) {
 
   fp$resolve_physical <- function(col) {
     fp$column_aliases[[col]] %||% col
+  }
+  fp$resolve_cast <- function(col, cast) {
+    if (!is.character(col) || length(col) != 1L || !nzchar(col)) return(col)
+    if (!is.character(cast) || length(cast) != 1L || !(cast %in% .VALID_VIEW_CASTS)) return(col)
+    casts <- fp$cast_aliases[[col]]
+    if (is.null(casts)) return(col)
+    target <- casts[[cast]]
+    if (is.null(target) || identical(fp$resolve_physical(col), target)) return(col)
+    target
   }
   fp$display_name <- function(col) {
     fp$token_to_display[[col]] %||% col
@@ -891,6 +928,7 @@ jasp_dataset <- function(path, fingerprints = NULL, dataset_id = "ds-1", filter_
   makeActiveBinding("base_rows", function() fp$base_rows %||% ds$num_rows, ds)
 
   ds$display_name <- function(column) fp$display_name(column)
+  ds$resolve_cast <- function(column, cast) fp$resolve_cast(column, cast)
   ds$decode_text  <- function(text) fp$decode_text(text)
   ds$decode_result_tree <- function(obj) fp$decode_result_tree(obj)
 

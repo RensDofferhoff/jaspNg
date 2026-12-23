@@ -669,7 +669,6 @@ jasp_run_analysis <- function(analysis_fn,
   opt_schema <- if (!is.null(spec)) spec$options else NULL
 
   overrides <- .extract_limit_overrides(options, limit_overrides)
-  opts_obj <- validate_jasp_options(opt_schema, options)
 
   primary_dataset <- NULL
   slot_datasets <- list()
@@ -695,6 +694,8 @@ jasp_run_analysis <- function(analysis_fn,
   }
 
   all_datasets <- unname(slot_datasets)
+  resolved_options <- .resolve_view_casts_in_options(options, all_datasets)
+  opts_obj <- validate_jasp_options(opt_schema, resolved_options)
   merged_tmap <- .merge_token_maps(all_datasets)
   merged_regex <- .compile_token_regex(merged_tmap)
 

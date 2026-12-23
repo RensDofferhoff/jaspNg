@@ -137,6 +137,146 @@ jasp_options <- function(...) {
     all(nms %in% c("value", "types", "optionKey"))
 }
 
+.extract_view_cast <- function(type_entry, comp_idx = 1L) {
+  if (is.null(type_entry)) return("")
+  if (is.character(type_entry)) {
+    if (length(type_entry) == 1L) {
+      t <- type_entry[1L]
+    } else if (comp_idx >= 1L && comp_idx <= length(type_entry)) {
+      t <- type_entry[comp_idx]
+    } else {
+      return("")
+    }
+    return(if (!is.na(t) && t %in% .VALID_VIEW_CASTS) t else "")
+  }
+  if (is.list(type_entry) && comp_idx >= 1L && comp_idx <= length(type_entry)) {
+    item <- type_entry[[comp_idx]]
+    if (is.character(item) && length(item) == 1L && !is.na(item) && item %in% .VALID_VIEW_CASTS) {
+      return(item)
+    }
+  }
+  ""
+}
+
+.resolve_view_casts_in_options <- function(raw_options, datasets) {
+  if (!is.list(raw_options) || inherits(raw_options, "jasp_options") || length(datasets) == 0L) {
+    return(raw_options)
+  }
+  has_casts <- any(vapply(datasets, function(ds) {
+    length(ds$fingerprints$cast_aliases) > 0L
+  }, logical(1L)))
+  if (!has_casts) return(raw_options)
+
+  resolve_name <- function(name, type_entry, comp_idx = 1L) {
+    if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name)) return(name)
+    cast <- .extract_view_cast(type_entry, comp_idx)
+    if (!nzchar(cast)) return(name)
+    for (ds in datasets) {
+      res <- ds$resolve_cast(name, cast)
+      if (!identical(res, name)) return(res)
+    }
+    name
+  }
+
+  rewrite_elem <- function(elem, type_entry) {
+    if (is.character(elem) && length(elem) == 1L) {
+      return(resolve_name(elem, type_entry, 1L))
+    }
+    if (is.character(elem) && length(elem) > 1L) {
+      return(vapply(seq_along(elem), function(j) resolve_name(elem[j], type_entry, j), character(1L)))
+    }
+    if (is.list(elem) && length(elem) > 0L && is.null(names(elem)) &&
+        all(vapply(elem, function(x) is.character(x) && length(x) == 1L, logical(1L)))) {
+      return(lapply(seq_along(elem), function(j) resolve_name(elem[[j]], type_entry, j)))
+    }
+    walk(elem)
+  }
+
+  type_for_idx <- function(types, idx) {
+    if (is.null(types)) return(NULL)
+    if (is.character(types)) {
+      if (length(types) == 1L) return(types)
+      if (idx <= length(types)) return(types[idx])
+      return(NULL)
+    }
+    if (is.list(types)) {
+      if (idx <= length(types)) return(types[[idx]])
+      return(NULL)
+    }
+    NULL
+  }
+
+  rewrite_var_node <- function(node) {
+    out <- node
+    opt_key <- node[["optionKey"]]
+    opt_key <- if (is.character(opt_key) && length(opt_key) == 1L && nzchar(opt_key)) opt_key else ""
+    keep_original <- nzchar(opt_key) && length(node) > 3L
+
+    values <- node[["value"]]
+    types  <- node[["types"]]
+
+    if (is.character(values) && length(values) == 1L) {
+      t_entry <- if (is.list(types) && length(types) >= 1L) types[[1L]]
+                 else if (is.character(types) && length(types) >= 1L) types[1L]
+                 else types
+      out[["value"]] <- resolve_name(values, t_entry, 1L)
+    } else if (is.character(values) && length(values) > 1L) {
+      out[["value"]] <- vapply(seq_along(values), function(i) {
+        resolve_name(values[i], type_for_idx(types, i), 1L)
+      }, character(1L))
+    } else if (is.list(values)) {
+      new_vals <- vector("list", length(values))
+      for (i in seq_along(values)) {
+        elem <- values[[i]]
+        t_entry <- type_for_idx(types, i)
+        if (nzchar(opt_key) && !keep_original && is.list(elem) && !is.null(names(elem)) && (opt_key %in% names(elem))) {
+          new_elem <- elem
+          for (kn in names(elem)) {
+            if (identical(kn, opt_key)) {
+              new_elem[[kn]] <- rewrite_elem(elem[[kn]], t_entry)
+            } else {
+              new_elem[[kn]] <- walk(elem[[kn]])
+            }
+          }
+          new_vals[[i]] <- new_elem
+        } else {
+          new_vals[[i]] <- rewrite_elem(elem, t_entry)
+        }
+      }
+      if (!is.null(names(values))) names(new_vals) <- names(values)
+      out[["value"]] <- new_vals
+    }
+
+    if (keep_original && !is.null(out[["columns"]])) {
+      cols_val <- out[["columns"]]
+      if (is.character(cols_val)) {
+        out[["columns"]] <- vapply(seq_along(cols_val), function(k) {
+          resolve_name(cols_val[k], type_for_idx(types, k), 1L)
+        }, character(1L))
+      } else if (is.list(cols_val)) {
+        out[["columns"]] <- lapply(seq_along(cols_val), function(k) {
+          cn <- cols_val[[k]]
+          if (is.character(cn) && length(cn) == 1L) resolve_name(cn, type_for_idx(types, k), 1L) else cn
+        })
+      }
+    }
+    out
+  }
+
+  walk <- function(obj) {
+    if (!is.list(obj) || is.data.frame(obj)) return(obj)
+    nms <- names(obj)
+    if (!is.null(nms) && ("value" %in% nms) && ("types" %in% nms)) {
+      return(rewrite_var_node(obj))
+    }
+    res <- lapply(obj, walk)
+    if (!is.null(nms)) names(res) <- nms
+    res
+  }
+
+  walk(raw_options)
+}
+
 .unwrap_qml <- function(val) {
   if (.is_qml_wrapper(val)) return(val$value)
   val
