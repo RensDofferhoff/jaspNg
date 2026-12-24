@@ -419,17 +419,23 @@ expect_valid_document <- function(doc) {
         stop(sprintf("VegaLitePlotNode '%s' missing top-level Vega-Lite view key", n$id), call. = FALSE)
       }
     }
+    if (identical(n$type, "data") && identical(n$status, "complete")) {
+      if (!is.list(n$data)) {
+        stop(sprintf("DataNode '%s' missing list `data` payload", n$id), call. = FALSE)
+      }
+    }
   }
   invisible(parsed)
 }
 
-#' Assert that zero raw `jasp_enc_hex_*` D11 tokens leaked into user-visible result fields
-#' (and `node$id` when `check_ids = TRUE`, since `ApaTable` uses `node$id` for CSV export filenames).
+#' Assert that zero raw `jasp_enc_hex_*` D11 tokens leaked into user-visible result fields,
+#' `node$export`, `DataNode$data`, or `node$id` (when `check_ids = TRUE`, since `ApaTable` uses
+#' `node$id` for CSV export filenames).
 #' @export
 expect_no_leaked_tokens <- function(doc, check_ids = TRUE) {
   parsed <- jsonlite::fromJSON(jasp_to_json(doc), simplifyVector = FALSE)
   skip_keys <- if (isTRUE(check_ids)) setdiff(.RESULT_STRUCTURAL_KEYS, "id") else .RESULT_STRUCTURAL_KEYS
-  walk <- function(obj, path = "$") {
+  walk_strict <- function(obj, path) {
     if (is.character(obj)) {
       if (any(grepl(.TOKEN_PREFIX, obj, fixed = TRUE))) {
         stop(sprintf("Leaked D11 token at %s: %s", path, paste(obj, collapse = ", ")), call. = FALSE)
@@ -438,8 +444,30 @@ expect_no_leaked_tokens <- function(doc, check_ids = TRUE) {
       nms <- names(obj)
       for (i in seq_along(obj)) {
         k <- if (!is.null(nms)) nms[i] else ""
-        if (nzchar(k) && k %in% skip_keys) next
+        if (nzchar(k) && grepl(.TOKEN_PREFIX, k, fixed = TRUE)) {
+          stop(sprintf("Leaked D11 token in key at %s.%s", path, k), call. = FALSE)
+        }
         sub_path <- if (nzchar(k)) paste0(path, ".", k) else sprintf("%s[%d]", path, i)
+        walk_strict(obj[[i]], sub_path)
+      }
+    }
+  }
+  walk <- function(obj, path = "$") {
+    if (is.character(obj)) {
+      if (any(grepl(.TOKEN_PREFIX, obj, fixed = TRUE))) {
+        stop(sprintf("Leaked D11 token at %s: %s", path, paste(obj, collapse = ", ")), call. = FALSE)
+      }
+    } else if (is.list(obj)) {
+      nms <- names(obj)
+      is_data_node <- !is.null(nms) && identical(obj[["type"]], "data")
+      for (i in seq_along(obj)) {
+        k <- if (!is.null(nms)) nms[i] else ""
+        sub_path <- if (nzchar(k)) paste0(path, ".", k) else sprintf("%s[%d]", path, i)
+        if (identical(k, "export") || (is_data_node && identical(k, "data"))) {
+          walk_strict(obj[[i]], sub_path)
+          next
+        }
+        if (nzchar(k) && k %in% skip_keys) next
         walk(obj[[i]], sub_path)
       }
     }
@@ -655,6 +683,11 @@ jasp_test_run <- function(analysis_fn, data = NULL, options = list(),
     plot = function(id) {
       n <- by_id[[id]]
       if (is.null(n) || !identical(n$type, "plot")) stop(sprintf("Plot '%s' not found", id), call. = FALSE)
+      n
+    },
+    data = function(id) {
+      n <- by_id[[id]]
+      if (is.null(n) || !identical(n$type, "data")) stop(sprintf("DataNode '%s' not found", id), call. = FALSE)
       n
     },
     output_column = function(key) {

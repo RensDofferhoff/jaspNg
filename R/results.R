@@ -91,6 +91,21 @@ ARROW_SIDECAR_MIN_ROWS <- 3000L
   obj
 }
 
+.sanitize_json_object <- function(obj, arg_name = "data") {
+  if (is.null(obj)) return(NULL)
+  if (!is.list(obj) || is.data.frame(obj)) {
+    stop(sprintf("`%s` must be a named list (or NULL).", arg_name), call. = FALSE)
+  }
+  if (length(obj) == 0L) {
+    return(structure(list(), names = character(0)))
+  }
+  nms <- names(obj)
+  if (is.null(nms) || any(!nzchar(nms))) {
+    stop(sprintf("`%s` must be a named list.", arg_name), call. = FALSE)
+  }
+  .sanitize_json_tree(obj)
+}
+
 .sanitize_df_for_json <- function(df) {
   n <- nrow(df)
   if (n == 0L) return(I(list()))
@@ -163,6 +178,30 @@ jasp_to_json <- function(obj) {
   digest <- substr(jasp_blake3(raw_bytes), 1L, 12L)
   safe_prefix <- .safe_file_token(prefix, fallback = "plot", max_len = 40L)
   fname <- sprintf("plotdata_%s_%s.arrow", safe_prefix, digest)
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+  dst <- file.path(output_dir, fname)
+  if (!file.exists(dst)) {
+    tmp <- file.path(output_dir, sprintf(".%s.%d.tmp", fname, Sys.getpid()))
+    writeBin(raw_bytes, tmp)
+    file.rename(tmp, dst)
+  }
+  fname
+}
+
+.write_data_arrow_sidecar <- function(df, output_dir, node_id) {
+  if (inherits(df, "Table") || inherits(df, "RecordBatch")) {
+    tbl <- df
+  } else if (is.data.frame(df)) {
+    tbl <- df
+  } else {
+    stop("report$data(): `df` must be a data.frame or Arrow Table.", call. = FALSE)
+  }
+  sink <- arrow::BufferOutputStream$create()
+  arrow::write_feather(tbl, sink, compression = "lz4")
+  raw_bytes <- as.raw(sink$finish()$data())
+  digest <- substr(jasp_blake3(raw_bytes), 1L, 12L)
+  safe_prefix <- .safe_file_token(jasp_slug_id(node_id), fallback = "data", max_len = 40L)
+  fname <- sprintf("data_%s_%s.arrow", safe_prefix, digest)
   dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
   dst <- file.path(output_dir, fname)
   if (!file.exists(dst)) {
@@ -752,7 +791,8 @@ jasp_report <- function(output_dir = NULL) {
     upsert(node)
   }
 
-  rep$table <- function(id, title, columns, rows = NULL, rows_ref = NULL, footnotes = NULL) {
+  rep$table <- function(id, title, columns, rows = NULL, rows_ref = NULL, footnotes = NULL,
+                        export = NULL) {
     norm_rows <- if (!is.null(rows)) {
       if (is.data.frame(rows)) {
         .df_to_records(rows)
@@ -775,11 +815,13 @@ jasp_report <- function(output_dir = NULL) {
     if (!is.null(norm_rows)) node$rows <- norm_rows
     if (!is.null(rows_ref)) node$rowsRef <- as.character(rows_ref)[1L]
     if (!is.null(footnotes) && length(footnotes) > 0L) node$footnotes <- I(unname(footnotes))
+    if (!is.null(export)) node$export <- .sanitize_json_object(export, arg_name = "export")
     upsert(node)
   }
 
   rep$plot <- function(id, title, spec_or_chart, caption = NULL,
-                       width = 480L, height = 320L, data_ref = NULL, output_dir = NULL) {
+                       width = 480L, height = 320L, data_ref = NULL, output_dir = NULL,
+                       export = NULL) {
     ctx <- jasp_current_context()
     eff_out <- output_dir %||% rep$.default_output_dir %||% (if (!is.null(ctx)) ctx$output_dir else NULL)
     clean_id <- jasp_slug_id(as.character(id)[1L])
@@ -798,6 +840,7 @@ jasp_report <- function(output_dir = NULL) {
     if (!is.null(data_ref)) node$dataRef <- as.character(data_ref)[1L]
     if (!is.null(ext$row_count)) node$rowCount <- as.integer(ext$row_count)
     if (!is.null(ext$selectable)) node$selectable <- isTRUE(ext$selectable)
+    if (!is.null(export)) node$export <- .sanitize_json_object(export, arg_name = "export")
     upsert(node)
   }
 
@@ -816,7 +859,8 @@ jasp_report <- function(output_dir = NULL) {
                               width = 480L,
                               height = 320L,
                               dpi = NULL,
-                              output_dir = NULL) {
+                              output_dir = NULL,
+                              export = NULL) {
     clean_id <- jasp_slug_id(as.character(id)[1L])
     recipe_spec <- NULL
     resolved_fmt <- NULL
@@ -891,10 +935,11 @@ jasp_report <- function(output_dir = NULL) {
     if (!is.null(caption)) node$caption <- as.character(caption)[1L]
     if (!is.null(recipe_spec)) node$recipe <- recipe_spec
     if (!is.null(resolved_key)) node$recipeKey <- as.character(resolved_key)[1L]
+    if (!is.null(export)) node$export <- .sanitize_json_object(export, arg_name = "export")
     upsert(node)
   }
 
-  rep$text <- function(id, content, title = NULL, format = c("markdown", "plain")) {
+  rep$text <- function(id, content, title = NULL, format = c("markdown", "plain"), export = NULL) {
     format <- match.arg(format)
     node <- list(
       type    = "text",
@@ -904,11 +949,12 @@ jasp_report <- function(output_dir = NULL) {
       content = as.character(content)[1L]
     )
     if (!is.null(title)) node$title <- as.character(title)[1L]
+    if (!is.null(export)) node$export <- .sanitize_json_object(export, arg_name = "export")
     upsert(node)
   }
 
   rep$callout <- function(id, content, level = c("info", "warning", "error"),
-                          title = NULL, limit_info = NULL) {
+                          title = NULL, limit_info = NULL, export = NULL) {
     level <- match.arg(level)
     node <- list(
       type    = "callout",
@@ -919,6 +965,7 @@ jasp_report <- function(output_dir = NULL) {
     )
     if (!is.null(title)) node$title <- as.character(title)[1L]
     if (!is.null(limit_info)) node$limitInfo <- limit_info
+    if (!is.null(export)) node$export <- .sanitize_json_object(export, arg_name = "export")
     upsert(node)
   }
 
@@ -946,7 +993,7 @@ jasp_report <- function(output_dir = NULL) {
     )
   }
 
-  rep$code <- function(id, content, language = c("r", "python"), title = NULL) {
+  rep$code <- function(id, content, language = c("r", "python"), title = NULL, export = NULL) {
     language <- match.arg(language)
     node <- list(
       type     = "code",
@@ -956,10 +1003,11 @@ jasp_report <- function(output_dir = NULL) {
       content  = as.character(content)[1L]
     )
     if (!is.null(title)) node$title <- as.character(title)[1L]
+    if (!is.null(export)) node$export <- .sanitize_json_object(export, arg_name = "export")
     upsert(node)
   }
 
-  rep$section <- function(id, title, children, collapsed_by_default = FALSE) {
+  rep$section <- function(id, title, children, collapsed_by_default = FALSE, export = NULL) {
     node <- list(
       type               = "section",
       id                 = as.character(id)[1L],
@@ -968,6 +1016,35 @@ jasp_report <- function(output_dir = NULL) {
       collapsedByDefault = isTRUE(collapsed_by_default),
       children           = I(unname(children))
     )
+    if (!is.null(export)) node$export <- .sanitize_json_object(export, arg_name = "export")
+    upsert(node)
+  }
+
+  rep$data <- function(id, data = list(), title = NULL, data_ref = NULL, df = NULL,
+                       output_dir = NULL, export = NULL) {
+    clean_id <- jasp_slug_id(as.character(id)[1L])
+    clean_data <- if (is.null(data)) {
+      structure(list(), names = character(0))
+    } else {
+      .sanitize_json_object(data, arg_name = "data")
+    }
+    resolved_ref <- if (!is.null(data_ref) && nzchar(as.character(data_ref)[1L])) {
+      as.character(data_ref)[1L]
+    } else if (!is.null(df)) {
+      staging_dir <- resolve_staging_dir(output_dir)
+      .write_data_arrow_sidecar(df, staging_dir, clean_id)
+    } else {
+      NULL
+    }
+    node <- list(
+      type   = "data",
+      id     = clean_id,
+      status = "complete",
+      data   = clean_data
+    )
+    if (!is.null(title)) node$title <- as.character(title)[1L]
+    if (!is.null(resolved_ref)) node$dataRef <- resolved_ref
+    if (!is.null(export)) node$export <- .sanitize_json_object(export, arg_name = "export")
     upsert(node)
   }
 
