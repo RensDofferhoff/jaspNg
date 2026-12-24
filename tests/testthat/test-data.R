@@ -33,54 +33,88 @@ test_that("monolithic Feather dataset computes column-granular fingerprints and 
   expect_equal(out_df[["a"]], c(1, 2, 3))
 })
 
-test_that("av2 view manifest supports clumped blobs, base_row_ids, and O(1) manifest fingerprinting", {
-  td <- tempfile("jasp_av2_")
-  dir.create(td)
+test_that("jasp-table-v3 view manifest supports clumped blobs, base_row_ids, and O(1) manifest fingerprinting", {
+  td <- tempfile("jasp_v3_view_")
+  dir.create(file.path(td, "cols"), recursive = TRUE)
+  dir.create(file.path(td, "rows"), recursive = TRUE)
   on.exit(unlink(td, recursive = TRUE), add = TRUE)
 
-  blob1 <- normalizePath(file.path(td, "blob1.arrow"), winslash = "/", mustWork = FALSE)
-  blob2 <- normalizePath(file.path(td, "blob2.arrow"), winslash = "/", mustWork = FALSE)
-  br_blob <- normalizePath(file.path(td, "base_row.arrow"), winslash = "/", mustWork = FALSE)
+  blob1 <- file.path(td, "cols", "blob1.arrow")
+  blob2 <- file.path(td, "cols", "blob2.arrow")
+  br_blob <- file.path(td, "rows", "base_row.arrow")
 
   arrow::write_feather(arrow::arrow_table(
-    jasp_enc_hex_78_end = c(10.0, 20.0, 30.0),
-    jasp_enc_hex_79_end = c(1.0, 2.0, 3.0)
-  ), blob1, compression = "uncompressed")
+    c0 = arrow::Array$create(c(10.0, 20.0, 30.0), type = arrow::float64()),
+    c1 = arrow::Array$create(c(1.0, 2.0, 3.0), type = arrow::float64())
+  ), blob1, compression = "lz4")
   arrow::write_feather(arrow::arrow_table(
-    jasp_enc_hex_67_end = c("A", "B", "A")
-  ), blob2, compression = "uncompressed")
+    c0 = arrow::Array$create(factor(c("A", "B", "A"), levels = c("B", "A")),
+                             type = arrow::dictionary(arrow::int32(), arrow::utf8(), ordered = FALSE))
+  ), blob2, compression = "lz4")
   arrow::write_feather(arrow::arrow_table(
     `__base_row` = arrow::Array$create(c(2L, 5L, 9L), type = arrow::int32())
-  ), br_blob, compression = "uncompressed")
+  ), br_blob, compression = "lz4")
 
-  av2_path <- file.path(td, "view.av2")
+  view_path <- file.path(td, "view.json")
   manifest <- list(
-    format_version = "av2",
+    format_version = "jasp-table-v3",
+    kind = "view",
+    dataset_id = "ds-1",
+    dataset_uid = "uid-1",
+    revision = 2L,
     rows = 3L,
-    base_rows = 10L,
-    base_row_rev = 4L,
-    base_row_path = br_blob,
-    base_row_column = "__base_row",
-    row_mask_hash = "rmh-001",
-    token_map = list(
-      jasp_enc_hex_78_end = "x",
-      jasp_enc_hex_79_end = "y",
-      jasp_enc_hex_67_end = "g"
-    ),
-    col_hashes = list(
-      jasp_enc_hex_78_end = "h-x",
-      jasp_enc_hex_79_end = "h-y",
-      jasp_enc_hex_67_end = "h-g"
-    ),
+    row_rev = 4L,
     columns = list(
-      list(field = "jasp_enc_hex_78_end", token = "jasp_enc_hex_78_end", path = blob1, blob_col = "jasp_enc_hex_78_end"),
-      list(field = "jasp_enc_hex_79_end", token = "jasp_enc_hex_79_end", path = blob1, blob_col = "jasp_enc_hex_79_end"),
-      list(field = "jasp_enc_hex_67_end", token = "jasp_enc_hex_67_end", path = blob2, blob_col = "jasp_enc_hex_67_end")
+      list(
+        name = "jasp_enc_hex_78_end",
+        display_name = "x",
+        measure = "scale",
+        data_type = "float64",
+        nullable = TRUE,
+        col_hash = "h-x",
+        blob = "cols/blob1.arrow",
+        blob_col = "c0",
+        view = list(source_token = "jasp_enc_hex_78_end", cast = "native")
+      ),
+      list(
+        name = "jasp_enc_hex_79_end",
+        display_name = "y",
+        measure = "scale",
+        data_type = "float64",
+        nullable = TRUE,
+        col_hash = "h-y",
+        blob = "cols/blob1.arrow",
+        blob_col = "c1",
+        view = list(source_token = "jasp_enc_hex_79_end", cast = "native")
+      ),
+      list(
+        name = "jasp_enc_hex_67_end",
+        display_name = "g",
+        measure = "nominal",
+        data_type = "dictionary",
+        nullable = TRUE,
+        col_hash = "h-g",
+        blob = normalizePath(blob2, winslash = "/"),
+        blob_col = "c0",
+        levels = list("B", "A"),
+        view = list(source_token = "jasp_enc_hex_67_end", cast = "nominal")
+      )
+    ),
+    view = list(
+      view_id = "v-001",
+      row_mask_hash = "rmh-001",
+      base_row = list(
+        blob = "rows/base_row.arrow",
+        blob_col = "__base_row",
+        base_rows = 10L,
+        base_row_rev = 4L
+      ),
+      spec = structure(list(), names = character(0))
     )
   )
-  writeLines(jsonlite::toJSON(manifest, auto_unbox = TRUE), av2_path)
+  writeLines(jsonlite::toJSON(manifest, auto_unbox = TRUE), view_path)
 
-  ds <- jasp_dataset(av2_path, dataset_id = "ds-1", filter_hash = "flt-abc")
+  ds <- jasp_dataset(view_path, dataset_id = "ds-1", filter_hash = "flt-abc")
   expect_equal(ds$dataset_id, "ds-1")
   expect_equal(ds$num_rows, 3L)
   expect_equal(ds$base_rows, 10L)
@@ -95,10 +129,13 @@ test_that("av2 view manifest supports clumped blobs, base_row_ids, and O(1) mani
   df <- v$to_data_frame(include_row_id = TRUE)
   expect_equal(df[["__row_id"]], c(2L, 5L, 9L))
   expect_equal(df[["jasp_enc_hex_78_end"]], c(10, 20, 30))
-  expect_equal(df[["g"]], c("A", "B", "A"))
+  expect_true(is.factor(df[["g"]]))
+  expect_false(is.ordered(df[["g"]]))
+  expect_equal(levels(df[["g"]]), c("B", "A"))
+  expect_equal(as.character(df[["g"]]), c("A", "B", "A"))
   expect_equal(v$base_row_ids(), c(2L, 5L, 9L))
 
-  # Verify exact BLAKE3 manifest formula matches spec
+  # Verify exact BLAKE3 manifest formula uses col_hash directly
   expected_fp <- jasp_blake3_chunks(list(
     "jasp-data-v1", as.raw(0L),
     "ds-1", as.raw(0L),
@@ -109,45 +146,47 @@ test_that("av2 view manifest supports clumped blobs, base_row_ids, and O(1) mani
   expect_equal(ds$select("jasp_enc_hex_78_end")$fingerprint, expected_fp)
 })
 
-test_that("ds2 dataset manifest computes O(1) jasp-baserow-v1 / jasp-basecol-v1 BLAKE3 fingerprints", {
-  td <- tempfile("jasp_ds2_")
-  dir.create(td)
+test_that("jasp-table-v3 dataset manifest uses col_hash directly for O(1) BLAKE3 fingerprinting", {
+  td <- tempfile("jasp_v3_ds_")
+  dir.create(file.path(td, "cols"), recursive = TRUE)
   on.exit(unlink(td, recursive = TRUE), add = TRUE)
 
-  blob <- file.path(td, "score.arrow")
-  arrow::write_feather(arrow::arrow_table(Score = c(1.5, 2.5)), blob, compression = "uncompressed")
-  ds2_path <- file.path(td, "base.ds2")
+  blob <- file.path(td, "cols", "score.arrow")
+  arrow::write_feather(arrow::arrow_table(c0 = c(1.5, 2.5)), blob, compression = "lz4")
+  ds_path <- file.path(td, "rev_0.json")
   writeLines(jsonlite::toJSON(list(
-    format_version = "ds2",
+    format_version = "jasp-table-v3",
+    kind = "dataset",
+    dataset_id = "ds-base",
     dataset_uid = "uid-99",
-    row_rev = 5L,
+    revision = 0L,
     rows = 2L,
+    row_rev = 5L,
     columns = list(list(
       name = "Score",
       display_name = "Score",
-      blob = "score.arrow",
-      blob_col = "Score",
-      arrow_type = "double",
-      level = "scale",
-      col_rev = 3L
-    ))
-  ), auto_unbox = TRUE), ds2_path)
+      measure = "scale",
+      data_type = "float64",
+      nullable = TRUE,
+      col_hash = "col-hash-score-v3",
+      blob = "cols/score.arrow",
+      blob_col = "c0",
+      storage = list(col_rev = 3L, data_rev = 1L)
+    )),
+    storage = list(next_rev = 1L, filters = list())
+  ), auto_unbox = TRUE), ds_path)
 
-  ds <- jasp_dataset(ds2_path, dataset_id = "ds-base")
+  ds <- jasp_dataset(ds_path, dataset_id = "ds-base")
   expect_equal(ds$dataset_id, "ds-base")
   expect_equal(ds$num_rows, 2L)
   expect_equal(ds$base_row_rev, 5L)
   expect_equal(ds$select("Score")$to_data_frame(include_row_id = TRUE)[["__row_id"]], c(0L, 1L))
 
   exp_row_h <- jasp_blake3_chunks(list("jasp-baserow-v1", as.raw(0L), "uid-99", as.raw(0L), "5"))
-  exp_col_h <- jasp_blake3_chunks(list(
-    "jasp-basecol-v1", as.raw(0L), "uid-99", as.raw(0L), "5", as.raw(0L),
-    "Score", as.raw(0L), "double", as.raw(0L), "scale", as.raw(0L), "3"
-  ))
   exp_fp <- jasp_blake3_chunks(list(
     "jasp-data-v1", as.raw(0L), "ds-base", as.raw(0L),
     exp_row_h, as.raw(0L), "", as.raw(0L),
-    "Score=", exp_col_h, as.raw(0L)
+    "Score=col-hash-score-v3", as.raw(0L)
   ))
   expect_equal(ds$select("Score")$fingerprint, exp_fp)
 })

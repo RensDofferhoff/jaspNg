@@ -165,78 +165,119 @@ test_that("data$column_meta() extracts all 10 physical Arrow types and jasp:* me
   expect_error(sub$column_meta("Count"), class = "jasp_projection_error")
 })
 
-test_that("column_meta works on ds2 and av2 manifests and jasp_column emits formatSpec JSON", {
+test_that("column_meta works on jasp-table-v3 dataset & view manifests (zero Arrow headers) and emits formatSpec JSON", {
   td <- tempfile("jasp_meta_man_")
-  dir.create(td)
+  dir.create(file.path(td, "cols"), recursive = TRUE)
   on.exit(unlink(td, recursive = TRUE), add = TRUE)
 
   tok_rev <- jaspNg:::.d11_encode_name("Revenue")
-  blob_path <- file.path(td, "rev.arrow")
+  blob_path <- file.path(td, "cols", "rev.arrow")
+  # Pure Arrow IPC blob — ZERO jasp:* schema or field metadata!
   arrow::write_feather(
     arrow::arrow_table(
       c0 = arrow::Array$create(c(100.25, 250.50))$cast(arrow::decimal128(38L, 6L)),
-      schema = arrow::schema(arrow::field(
-        "c0", arrow::decimal128(38L, 6L),
-        metadata = list("jasp:semantic" = "currency", "jasp:currency_code" = "USD", "jasp:decimals" = "2")
-      ))
+      schema = arrow::schema(arrow::field("c0", arrow::decimal128(38L, 6L)))
     ),
     blob_path,
-    compression = "uncompressed"
+    compression = "lz4"
   )
 
-  # ds2 manifest
-  ds2_path <- file.path(td, "rev_0.json")
+  # jasp-table-v3 kind = "dataset" manifest
+  ds_path <- file.path(td, "rev_0.json")
   writeLines(jsonlite::toJSON(list(
-    format_version = "ds2",
+    format_version = "jasp-table-v3",
+    kind = "dataset",
+    dataset_id = "ds-1",
     dataset_uid = "u-1",
-    row_rev = 0L,
+    revision = 0L,
     rows = 2L,
+    row_rev = 0L,
     columns = list(list(
       name = tok_rev,
       display_name = "Revenue",
-      level = "scale",
-      arrow_type = "decimal128",
-      decimal_scale = 6L,
-      semantic = "currency",
-      currency_code = "USD",
-      decimals = 2L,
-      col_rev = 1L,
-      blob = "rev.arrow",
-      blob_col = "c0"
-    ))
-  ), auto_unbox = TRUE), ds2_path)
-  ds2 <- jasp_dataset(ds2_path)
-  m_ds2 <- ds2$column_meta("Revenue")
-  expect_equal(m_ds2$data_type, "decimal")
-  expect_equal(m_ds2$decimal_scale, 6L)
-  expect_equal(m_ds2$semantic, "currency")
-  expect_equal(m_ds2$currency_code, "USD")
+      measure = "scale",
+      data_type = "decimal128",
+      nullable = TRUE,
+      col_hash = "h-rev-ds",
+      blob = "cols/rev.arrow",
+      blob_col = "c0",
+      format = list(
+        decimal_scale = 6L,
+        semantic = "currency",
+        currency_code = "USD",
+        decimals = 2L
+      ),
+      description = "Gross revenue",
+      labels = list("0" = "None"),
+      empty_values = list("-999"),
+      storage = list(col_rev = 1L, data_rev = 1L)
+    )),
+    storage = list(next_rev = 1L, filters = list())
+  ), auto_unbox = TRUE), ds_path)
+  ds_v3 <- jasp_dataset(ds_path)
+  m_ds <- ds_v3$column_meta("Revenue")
+  expect_equal(m_ds$data_type, "decimal")
+  expect_equal(m_ds$decimal_scale, 6L)
+  expect_equal(m_ds$semantic, "currency")
+  expect_equal(m_ds$currency_code, "USD")
+  expect_equal(m_ds$decimals, 2L)
+  expect_equal(m_ds$description, "Gross revenue")
+  expect_equal(m_ds$labels, list("0" = "None"))
+  expect_equal(m_ds$empty_values, "-999")
 
-  # av2 manifest
-  av2_path <- file.path(td, "view.json")
+  # jasp-table-v3 kind = "view" manifest (with absolute blob path & zero Arrow headers)
+  view_path <- file.path(td, "view.json")
   writeLines(jsonlite::toJSON(list(
-    format_version = "av2",
+    format_version = "jasp-table-v3",
+    kind = "view",
+    dataset_id = "ds-1",
+    dataset_uid = "u-1",
+    revision = 0L,
     rows = 2L,
-    row_mask_hash = "rmh",
-    token_map = stats::setNames(list("Revenue"), tok_rev),
-    col_hashes = stats::setNames(list("h1"), tok_rev),
+    row_rev = 0L,
     columns = list(list(
-      field = tok_rev,
-      token = tok_rev,
-      as = "scale",
-      path = normalizePath(blob_path, winslash = "/"),
-      blob_col = "c0"
-    ))
-  ), auto_unbox = TRUE), av2_path)
-  av2 <- jasp_dataset(av2_path)
-  m_av2 <- av2$column_meta("Revenue")
-  expect_equal(m_av2$data_type, "decimal")
-  expect_equal(m_av2$semantic, "currency")
-  expect_equal(m_av2$currency_code, "USD")
-  expect_equal(m_av2$decimals, 2L)
+      name = paste0(tok_rev, "_scale"),
+      display_name = "Amount EUR",
+      measure = "scale",
+      data_type = "decimal128",
+      nullable = TRUE,
+      col_hash = "h-rev-view",
+      blob = normalizePath(blob_path, winslash = "/"),
+      blob_col = "c0",
+      format = list(
+        decimal_scale = 6L,
+        semantic = "currency",
+        currency_code = "EUR",
+        decimals = 2L
+      ),
+      description = "Net EUR",
+      view = list(source_token = tok_rev, cast = "scale")
+    )),
+    view = list(
+      view_id = "v-bg",
+      row_mask_hash = "rmh",
+      base_row = list(
+        blob = "cols/rev.arrow",
+        blob_col = "c0",
+        base_rows = 2L,
+        base_row_rev = 0L
+      ),
+      spec = structure(list(), names = character(0))
+    )
+  ), auto_unbox = TRUE), view_path)
+  vw <- jasp_dataset(view_path)
+  m_vw <- vw$column_meta(tok_rev)
+  expect_equal(m_vw$data_type, "decimal")
+  expect_equal(m_vw$decimal_scale, 6L)
+  expect_equal(m_vw$semantic, "currency")
+  expect_equal(m_vw$currency_code, "EUR")
+  expect_equal(m_vw$decimals, 2L)
+  expect_equal(m_vw$description, "Net EUR")
+  expect_null(m_vw$labels)
+  expect_null(m_vw$empty_values)
 
   # jasp_format_spec_from_meta & jasp_column / jasp_col formatSpec JSON emission
-  fspec <- jasp_format_spec_from_meta(m_ds2)
+  fspec <- jasp_format_spec_from_meta(m_ds)
   expect_equal(fspec$kind, "currency")
   expect_equal(fspec$currencyCode, "USD")
   expect_equal(fspec$currencySymbol, "$")
@@ -272,38 +313,4 @@ test_that("column_meta works on ds2 and av2 manifests and jasp_column emits form
   expect_equal(cols[[3L]]$formatSpec$durationUnit, "h")
   expect_equal(parsed$nodes[[1L]]$rows[[1L]]$dt, "2026-12-24")
   expect_equal(parsed$nodes[[1L]]$rows[[1L]]$dur, 7200000000)
-
-  # Zero-copy hardlinked bg_*.arrow blob: empty Arrow field metadata, jasp:* lives in entry$metadata
-  bg_blob <- file.path(td, "bg_base.arrow")
-  bg_tbl <- arrow::arrow_table(c0 = arrow::Array$create(c(12.34), type = arrow::decimal128(38L, 6L)))
-  arrow::write_feather(bg_tbl, bg_blob, compression = "uncompressed")
-  av2_bg_path <- file.path(td, "view_bg.json")
-  writeLines(jsonlite::toJSON(list(
-    format_version = "av2",
-    view_id = "v-bg",
-    base_revision = 0L,
-    dataset_id = "ds-1",
-    rows = 1L,
-    token_map = stats::setNames(list("Amount EUR"), tok_rev),
-    columns = list(list(
-      field = paste0(tok_rev, "_scale"),
-      token = tok_rev,
-      as = "scale",
-      path = bg_blob,
-      blob_col = "c0",
-      metadata = list(
-        `jasp:display_name` = "Amount EUR",
-        `jasp:type` = "scale",
-        `jasp:semantic` = "currency",
-        `jasp:currency_code` = "EUR",
-        `jasp:decimals` = "2"
-      )
-    ))
-  ), auto_unbox = TRUE), av2_bg_path)
-  av2_bg <- jasp_dataset(av2_bg_path)
-  m_bg <- av2_bg$column_meta(tok_rev)
-  expect_equal(m_bg$data_type, "decimal")
-  expect_equal(m_bg$semantic, "currency")
-  expect_equal(m_bg$currency_code, "EUR")
-  expect_equal(m_bg$decimals, 2L)
 })

@@ -252,113 +252,252 @@ jasp_to_json <- function(obj) {
 .normalize_r_vec_to_arrow <- function(values) {
   inferred_levels <- NULL
   inferred_measure <- NULL
+  inferred_data_type <- NULL
+  inferred_decimal_scale <- NULL
+  inferred_timezone <- NULL
 
   if (inherits(values, "Array") || inherits(values, "ChunkedArray")) {
-    arr <- if (inherits(values, "ChunkedArray")) values$combine_chunks() else values
+    arr <- if (inherits(values, "ChunkedArray")) arrow::as_arrow_array(values) else values
     t_str <- arr$type$ToString()
     if (startsWith(t_str, "dictionary")) {
       v <- arr$as_vector()
       if (is.factor(v)) {
         inferred_levels <- levels(v)
         inferred_measure <- if (is.ordered(v)) "ordinal" else "nominal"
+      } else {
+        inferred_measure <- "nominal"
       }
+      inferred_data_type <- "dictionary"
       arr <- arr$cast(arrow::utf8())
-    } else if (t_str %in% c("large_string", "string_view")) {
-      arr <- arr$cast(arrow::utf8())
+    } else if (t_str %in% c("large_string", "string_view", "string", "utf8")) {
+      if (t_str %in% c("large_string", "string_view")) arr <- arr$cast(arrow::utf8())
       inferred_measure <- "nominal"
+      inferred_data_type <- NULL
     } else if (t_str == "null") {
       arr <- arrow::Array$create(rep(NA_real_, length(arr)), type = arrow::float64())
       inferred_measure <- "scale"
-    } else if (grepl("^(double|float|int|uint|decimal|date|timestamp|time|duration)", t_str)) {
+      inferred_data_type <- "float64"
+    } else if (grepl("^decimal(128|256)?\\(", t_str)) {
+      cls <- .classify_arrow_type_r(arr$type)
       inferred_measure <- "scale"
+      inferred_data_type <- "decimal128"
+      inferred_decimal_scale <- cls$decimal_scale
+    } else if (grepl("^date(32|64)", t_str)) {
+      inferred_measure <- "scale"
+      inferred_data_type <- "date32"
+    } else if (grepl("^timestamp\\[", t_str)) {
+      cls <- .classify_arrow_type_r(arr$type)
+      inferred_measure <- "scale"
+      inferred_data_type <- "timestamp"
+      inferred_timezone <- cls$arrow_tz
+    } else if (grepl("^time(32|64)", t_str)) {
+      inferred_measure <- "ordinal"
+      inferred_data_type <- "time64"
+    } else if (grepl("^duration\\[", t_str)) {
+      inferred_measure <- "scale"
+      inferred_data_type <- "duration"
+    } else if (identical(t_str, "bool")) {
+      inferred_measure <- "nominal"
+      inferred_data_type <- "boolean"
+    } else if (grepl("^u?int(8|16|32|64)$", t_str)) {
+      inferred_measure <- "scale"
+      inferred_data_type <- "int64"
+    } else if (t_str %in% c("double", "float", "halffloat")) {
+      inferred_measure <- "scale"
+      inferred_data_type <- "float64"
     } else {
       inferred_measure <- "nominal"
+      inferred_data_type <- NULL
     }
-    return(list(array = arr, levels = inferred_levels, measure = inferred_measure))
+    return(list(
+      array         = arr,
+      levels        = inferred_levels,
+      measure       = inferred_measure,
+      data_type     = inferred_data_type,
+      decimal_scale = inferred_decimal_scale,
+      timezone      = inferred_timezone
+    ))
   }
 
   if (inherits(values, "POSIXlt")) values <- as.POSIXct(values)
   if (inherits(values, "Date")) {
     arr <- arrow::Array$create(values, type = arrow::date32())
-    return(list(array = arr, levels = NULL, measure = "scale"))
+    return(list(array = arr, levels = NULL, measure = "scale", data_type = "date32",
+                decimal_scale = NULL, timezone = NULL))
   }
   if (inherits(values, "POSIXct")) {
     tz <- attr(values, "tzone")
     tz <- if (is.character(tz) && length(tz) >= 1L && !is.na(tz[1L]) && nzchar(tz[1L])) tz[1L] else ""
     dt <- if (nzchar(tz)) arrow::timestamp("us", timezone = tz) else arrow::timestamp("us")
     arr <- arrow::Array$create(values, type = dt)
-    return(list(array = arr, levels = NULL, measure = "scale"))
+    return(list(array = arr, levels = NULL, measure = "scale", data_type = "timestamp",
+                decimal_scale = NULL, timezone = if (nzchar(tz)) tz else NULL))
   }
   if (inherits(values, "hms")) {
     arr <- arrow::Array$create(values, type = arrow::time64("us"))
-    return(list(array = arr, levels = NULL, measure = "scale"))
+    return(list(array = arr, levels = NULL, measure = "ordinal", data_type = "time64",
+                decimal_scale = NULL, timezone = NULL))
   }
   if (inherits(values, "difftime")) {
     secs <- as.difftime(as.numeric(values, units = "secs"), units = "secs")
     arr <- arrow::Array$create(secs, type = arrow::duration("us"))
-    return(list(array = arr, levels = NULL, measure = "scale"))
+    return(list(array = arr, levels = NULL, measure = "scale", data_type = "duration",
+                decimal_scale = NULL, timezone = NULL))
   }
   if (inherits(values, "integer64")) {
     arr <- arrow::Array$create(values, type = arrow::int64())
-    return(list(array = arr, levels = NULL, measure = "scale"))
+    return(list(array = arr, levels = NULL, measure = "scale", data_type = "int64",
+                decimal_scale = NULL, timezone = NULL))
   }
   if (is.factor(values)) {
     inferred_levels <- levels(values)
     inferred_measure <- if (is.ordered(values)) "ordinal" else "nominal"
     arr <- arrow::Array$create(as.character(values), type = arrow::utf8())
-    return(list(array = arr, levels = inferred_levels, measure = inferred_measure))
+    return(list(array = arr, levels = inferred_levels, measure = inferred_measure,
+                data_type = "dictionary", decimal_scale = NULL, timezone = NULL))
   }
   if (is.character(values)) {
     arr <- arrow::Array$create(values, type = arrow::utf8())
-    return(list(array = arr, levels = NULL, measure = "nominal"))
+    return(list(array = arr, levels = NULL, measure = "nominal", data_type = NULL,
+                decimal_scale = NULL, timezone = NULL))
   }
   if (is.integer(values)) {
-    arr <- arrow::Array$create(values, type = arrow::int32())
-    return(list(array = arr, levels = NULL, measure = "scale"))
+    arr <- arrow::Array$create(values, type = arrow::int64())
+    return(list(array = arr, levels = NULL, measure = "scale", data_type = "int64",
+                decimal_scale = NULL, timezone = NULL))
   }
   if (is.numeric(values)) {
     arr <- arrow::Array$create(as.double(values), type = arrow::float64())
-    return(list(array = arr, levels = NULL, measure = "scale"))
+    return(list(array = arr, levels = NULL, measure = "scale", data_type = "float64",
+                decimal_scale = NULL, timezone = NULL))
   }
   if (is.logical(values)) {
     if (all(is.na(values))) {
       arr <- arrow::Array$create(rep(NA_real_, length(values)), type = arrow::float64())
-      return(list(array = arr, levels = NULL, measure = "scale"))
+      return(list(array = arr, levels = NULL, measure = "scale", data_type = "float64",
+                  decimal_scale = NULL, timezone = NULL))
     }
     arr <- arrow::Array$create(values, type = arrow::boolean())
-    return(list(array = arr, levels = NULL, measure = "nominal"))
+    return(list(array = arr, levels = NULL, measure = "nominal", data_type = "boolean",
+                decimal_scale = NULL, timezone = NULL))
   }
   arr <- arrow::Array$create(as.character(values), type = arrow::utf8())
-  list(array = arr, levels = NULL, measure = "nominal")
+  list(array = arr, levels = NULL, measure = "nominal", data_type = NULL,
+       decimal_scale = NULL, timezone = NULL)
 }
 
-.build_jasp_field_metadata <- function(measure_type, levels = NULL, labels = NULL,
-                                       description = NULL, empty_values = NULL) {
-  if (!(measure_type %in% c("scale", "ordinal", "nominal"))) {
-    stop(sprintf("Invalid column_type '%s'; expected 'scale', 'ordinal', or 'nominal'", measure_type),
+.normalize_column_format <- function(fmt = NULL, decimal_scale = NULL, timezone = NULL) {
+  f <- if (is.list(fmt)) fmt else list()
+  out <- list()
+
+  ds <- .norm_int(f[["decimal_scale"]] %||% decimal_scale)
+  if (!is.null(ds)) out$decimal_scale <- ds
+
+  sem_raw <- f[["semantic"]]
+  if (is.character(sem_raw) && length(sem_raw) == 1L && !is.na(sem_raw)) {
+    sem_v <- tolower(trimws(sem_raw))
+    if (sem_v %in% c("general", .VALID_SEMANTICS)) {
+      out$semantic <- sem_v
+    }
+  }
+
+  cc <- .norm_nonempty_str(f[["currency_code"]] %||% f[["currencyCode"]])
+  if (!is.null(cc)) out$currency_code <- toupper(cc)
+
+  tz <- .norm_nonempty_str(f[["timezone"]] %||% timezone)
+  if (!is.null(tz)) out$timezone <- tz
+
+  dec <- .norm_nonneg_int(f[["decimals"]])
+  if (!is.null(dec)) out$decimals <- dec
+
+  du <- .norm_nonempty_str(f[["duration_unit"]] %||% f[["durationUnit"]])
+  if (!is.null(du)) out$duration_unit <- tolower(du)
+
+  ul <- .norm_nonempty_str(f[["unit_label"]] %||% f[["unitLabel"]] %||% f[["unit"]])
+  if (!is.null(ul)) out$unit_label <- ul
+
+  df <- .norm_nonempty_str(f[["date_format"]] %||% f[["dateFormat"]])
+  if (!is.null(df)) out$date_format <- df
+
+  if (length(out) == 0L) NULL else out
+}
+
+.build_column_descriptor <- function(display_name, measure, staging_dir,
+                                     name = NULL, data_type = NULL, format = NULL,
+                                     levels = NULL, labels = NULL,
+                                     description = NULL, empty_values = NULL) {
+  measure <- tolower(trimws(as.character(measure)[1L]))
+  if (!(measure %in% .VALID_MEASURES)) {
+    stop(sprintf("Invalid column_type '%s'; expected 'scale', 'ordinal', or 'nominal'", measure),
          call. = FALSE)
   }
-  meta <- list("jasp:type" = measure_type)
+
+  desc <- list()
+  if (!is.null(name) && nzchar(as.character(name)[1L])) {
+    desc$name <- as.character(name)[1L]
+  }
+  desc$display_name <- as.character(display_name)[1L]
+  desc$measure <- measure
+
+  if (!is.null(data_type)) {
+    dt <- tolower(trimws(as.character(data_type)[1L]))
+    if (!(dt %in% .VALID_TABLE_DATA_TYPES)) {
+      stop(sprintf("Invalid data_type '%s'; expected one of: %s",
+                   dt, paste(.VALID_TABLE_DATA_TYPES, collapse = ", ")),
+           call. = FALSE)
+    }
+    desc$data_type <- dt
+  }
+
+  if (!is.null(format) && length(format) > 0L) {
+    desc$format <- format
+  }
+
   if (!is.null(levels)) {
-    meta[["jasp:levels"]] <- as.character(jsonlite::toJSON(I(as.list(as.character(levels))), auto_unbox = TRUE))
+    stored <- .store_column_levels(staging_dir, levels)
+    if (!is.null(stored[["levels"]])) {
+      desc$levels <- stored[["levels"]]
+    } else if (!is.null(stored[["levels_blob"]])) {
+      desc$levels_blob <- stored[["levels_blob"]]
+    }
   }
+
   if (!is.null(labels) && length(labels) > 0L) {
-    meta[["jasp:labels"]] <- as.character(jsonlite::toJSON(as.list(labels), auto_unbox = TRUE))
+    lab_list <- as.list(labels)
+    lab_nms <- names(lab_list)
+    if (!is.null(lab_nms)) {
+      clean_labs <- list()
+      for (k in lab_nms) {
+        if (!nzchar(k)) next
+        v <- lab_list[[k]]
+        if (!is.null(v) && !is.na(v) && nzchar(as.character(v)[1L])) {
+          clean_labs[[k]] <- as.character(v)[1L]
+        }
+      }
+      if (length(clean_labs) > 0L) {
+        desc$labels <- clean_labs
+      }
+    }
   }
-  if (!is.null(description) && nzchar(description)) {
-    meta[["jasp:description"]] <- as.character(description)[1L]
+
+  if (!is.null(description) && nzchar(as.character(description)[1L])) {
+    desc$description <- as.character(description)[1L]
   }
-  if (!is.null(empty_values)) {
-    meta[["jasp:empty_values"]] <- as.character(jsonlite::toJSON(I(as.list(as.character(empty_values))), auto_unbox = TRUE))
+
+  if (!is.null(empty_values) && length(empty_values) > 0L) {
+    ev <- as.character(unlist(empty_values, use.names = FALSE))
+    ev <- ev[!is.na(ev) & nzchar(ev)]
+    if (length(ev) > 0L) {
+      desc$empty_values <- I(as.list(ev))
+    }
   }
-  meta
+
+  desc
 }
 
 .write_staging_arrow_ipc <- function(tbl, output_dir, rel_path) {
   sink <- arrow::BufferOutputStream$create()
-  writer <- arrow::RecordBatchFileWriter$create(sink, tbl$schema)
-  writer$write_table(tbl)
-  writer$close()
+  arrow::write_feather(tbl, sink, compression = "lz4")
   raw_bytes <- as.raw(sink$finish()$data())
 
   dst <- file.path(output_dir, rel_path)
@@ -846,6 +985,7 @@ jasp_report <- function(output_dir = NULL) {
                                 column_type = NULL, row_ids = NULL,
                                 levels = NULL, labels = NULL, description = NULL,
                                 empty_values = NULL,
+                                data_type = NULL, format = NULL,
                                 on_collision = c("disambiguate", "error"),
                                 commit = c("auto", "manual"),
                                 show_card = TRUE, card_id = NULL, title = NULL,
@@ -888,10 +1028,26 @@ jasp_report <- function(output_dir = NULL) {
     norm <- .normalize_r_vec_to_arrow(values)
     val_arr <- norm$array
     eff_type <- column_type %||% norm$measure %||% "scale"
-    eff_levels <- if (!is.null(levels)) levels else norm$levels
-    fmeta <- .build_jasp_field_metadata(
-      measure_type = eff_type, levels = eff_levels, labels = labels,
-      description = description, empty_values = empty_values
+    eff_levels <- if (!is.null(levels)) {
+      levels
+    } else if (!identical(eff_type, "scale")) {
+      norm$levels
+    } else {
+      NULL
+    }
+    eff_data_type <- if (!is.null(data_type)) {
+      data_type
+    } else if (!is.null(eff_levels) && eff_type %in% c("nominal", "ordinal")) {
+      "dictionary"
+    } else if (identical(eff_type, "scale") && identical(norm$data_type, "dictionary")) {
+      NULL
+    } else {
+      norm$data_type
+    }
+    eff_format <- .normalize_column_format(
+      fmt = format,
+      decimal_scale = norm$decimal_scale,
+      timezone = norm$timezone
     )
 
     staging_col <- "value"
@@ -908,7 +1064,7 @@ jasp_report <- function(output_dir = NULL) {
       row_id_col <- "__row_id"
       sch <- arrow::schema(
         arrow::field(row_id_col, arrow::int32()),
-        arrow::field(staging_col, val_arr$type, metadata = fmeta)
+        arrow::field(staging_col, val_arr$type)
       )
       tbl <- arrow::arrow_table("__row_id" = rid_arr, value = val_arr, schema = sch)
     } else {
@@ -926,22 +1082,36 @@ jasp_report <- function(output_dir = NULL) {
           ), call. = FALSE)
         }
       }
-      sch <- arrow::schema(arrow::field(staging_col, val_arr$type, metadata = fmeta))
+      sch <- arrow::schema(arrow::field(staging_col, val_arr$type))
       tbl <- arrow::arrow_table(value = val_arr, schema = sch)
     }
 
     staging_dir <- resolve_staging_dir(output_dir)
+    col_desc <- .build_column_descriptor(
+      display_name = name,
+      measure      = eff_type,
+      staging_dir  = staging_dir,
+      name         = NULL,
+      data_type    = eff_data_type,
+      format       = eff_format,
+      levels       = eff_levels,
+      labels       = labels,
+      description  = description,
+      empty_values = empty_values
+    )
+
     safe_key <- .safe_file_token(jasp_slug_id(key), fallback = "col", max_len = 48L)
     rel_path <- paste0("_outputs/col_", safe_key, ".arrow")
     raw_bytes <- .write_staging_arrow_ipc(tbl, staging_dir, rel_path)
 
     content_hash <- jasp_blake3_chunks(list(
-      charToRaw("jasp-col-out-v1"), as.raw(0L),
+      charToRaw("jasp-col-out-v3"), as.raw(0L),
       charToRaw(target_dataset_id), as.raw(0L),
       charToRaw(name), as.raw(0L),
       charToRaw(row_id_col %||% ""), as.raw(0L),
       charToRaw(base_row_path_spec %||% ""), as.raw(0L),
       charToRaw(on_collision), as.raw(0L),
+      charToRaw(enc2utf8(jasp_to_json(col_desc))), as.raw(0L),
       raw_bytes
     ))
 
@@ -953,7 +1123,8 @@ jasp_report <- function(output_dir = NULL) {
       staging_column    = staging_col,
       on_collision      = on_collision,
       commit            = commit,
-      content_hash      = content_hash
+      content_hash      = content_hash,
+      column            = col_desc
     )
     if (!is.null(row_id_col)) spec$row_id_column <- row_id_col
     if (!is.null(base_row_path_spec)) spec$base_row_path <- base_row_path_spec
@@ -983,6 +1154,7 @@ jasp_report <- function(output_dir = NULL) {
   rep$output_dataset <- function(key, title, data, description = NULL,
                                  column_types = NULL, levels = NULL, labels = NULL,
                                  column_descriptions = NULL, empty_values = NULL,
+                                 column_data_types = NULL, column_formats = NULL,
                                  commit = c("auto", "manual"),
                                  show_card = TRUE, preview_rows = 5L, preview_cols = 6L,
                                  card_id = NULL, output_dir = NULL) {
@@ -1005,37 +1177,70 @@ jasp_report <- function(output_dir = NULL) {
       stop("output_dataset: expects a data.frame, arrow::Table, or named list of columns", call. = FALSE)
     }
 
+    staging_dir <- resolve_staging_dir(output_dir)
     norm_fields <- vector("list", length(col_names))
     norm_arrays <- vector("list", length(col_names))
+    col_descs <- vector("list", length(col_names))
     names(norm_arrays) <- col_names
     for (i in seq_along(col_names)) {
       cn <- col_names[i]
       norm <- .normalize_r_vec_to_arrow(raw_cols[[cn]])
       ctype <- if (!is.null(column_types) && !is.null(column_types[[cn]])) column_types[[cn]] else (norm$measure %||% "scale")
-      eff_lvls <- if (!is.null(levels) && !is.null(levels[[cn]])) levels[[cn]] else norm$levels
-      fmeta <- .build_jasp_field_metadata(
-        measure_type = ctype,
+      eff_lvls <- if (!is.null(levels) && !is.null(levels[[cn]])) {
+        levels[[cn]]
+      } else if (!identical(ctype, "scale")) {
+        norm$levels
+      } else {
+        NULL
+      }
+      explicit_dt <- if (!is.null(column_data_types)) column_data_types[[cn]] else NULL
+      eff_dt <- if (!is.null(explicit_dt)) {
+        explicit_dt
+      } else if (!is.null(eff_lvls) && ctype %in% c("nominal", "ordinal")) {
+        "dictionary"
+      } else if (identical(ctype, "scale") && identical(norm$data_type, "dictionary")) {
+        NULL
+      } else {
+        norm$data_type
+      }
+      eff_fmt <- .normalize_column_format(
+        fmt = if (!is.null(column_formats)) column_formats[[cn]] else NULL,
+        decimal_scale = norm$decimal_scale,
+        timezone = norm$timezone
+      )
+      col_desc_text <- if (!is.null(column_descriptions) && !is.null(column_descriptions[[cn]])) {
+        jasp_decode(column_descriptions[[cn]])
+      } else {
+        NULL
+      }
+      col_descs[[i]] <- .build_column_descriptor(
+        display_name = jasp_decode(cn),
+        measure      = ctype,
+        staging_dir  = staging_dir,
+        name         = cn,
+        data_type    = eff_dt,
+        format       = eff_fmt,
         levels       = eff_lvls,
         labels       = if (!is.null(labels)) labels[[cn]] else NULL,
-        description  = if (!is.null(column_descriptions)) column_descriptions[[cn]] else NULL,
+        description  = col_desc_text,
         empty_values = if (!is.null(empty_values)) empty_values[[cn]] else NULL
       )
-      norm_fields[[i]] <- arrow::field(cn, norm$array$type, metadata = fmeta)
+      norm_fields[[i]] <- arrow::field(cn, norm$array$type)
       norm_arrays[[i]] <- norm$array
     }
 
     sch <- do.call(arrow::schema, norm_fields)
     norm_tbl <- do.call(arrow::arrow_table, c(norm_arrays, list(schema = sch)))
 
-    staging_dir <- resolve_staging_dir(output_dir)
     safe_key <- .safe_file_token(jasp_slug_id(key), fallback = "dataset", max_len = 48L)
     rel_path <- paste0("_outputs/ds_", safe_key, ".arrow")
     raw_bytes <- .write_staging_arrow_ipc(norm_tbl, staging_dir, rel_path)
 
     content_hash <- jasp_blake3_chunks(list(
-      charToRaw("jasp-ds-out-v1"), as.raw(0L),
+      charToRaw("jasp-ds-out-v3"), as.raw(0L),
       charToRaw(title), as.raw(0L),
       charToRaw(description %||% ""), as.raw(0L),
+      charToRaw(enc2utf8(jasp_to_json(I(col_descs)))), as.raw(0L),
       raw_bytes
     ))
 
@@ -1044,7 +1249,8 @@ jasp_report <- function(output_dir = NULL) {
       title        = title,
       staging_path = rel_path,
       commit       = commit,
-      content_hash = content_hash
+      content_hash = content_hash,
+      columns      = I(col_descs)
     )
     if (!is.null(description)) spec$description <- description
     rep$.output_datasets[[key]] <- spec

@@ -1,34 +1,88 @@
-test_that("av2 dual-cast options resolve {value, types} to pre-cast columns without analysis conversions", {
+test_that("jasp-table-v3 dual-cast view options resolve {value, types} to pre-cast columns without analysis conversions", {
   tmp <- tempfile("jasp-ng-casts-")
-  dir.create(tmp, recursive = TRUE)
+  dir.create(file.path(tmp, "cols"), recursive = TRUE)
+  dir.create(file.path(tmp, "rows"), recursive = TRUE)
   on.exit(unlink(tmp, recursive = TRUE), add = TRUE)
 
   v1_tok <- "jasp_enc_hex_5631_end"
   f5_tok <- "jasp_enc_hex_66616346697665_end"
 
-  arrow::write_feather(data.frame(c0 = c(1, 2, 3, 4, 5)), file.path(tmp, "v1.arrow"))
+  arrow::write_feather(arrow::arrow_table(c0 = c(1, 2, 3, 4, 5)), file.path(tmp, "cols", "v1.arrow"), compression = "lz4")
   arrow::write_feather(
-    data.frame(c12 = ordered(c("1", "2", "3", "4", "5"), levels = c("1", "2", "3", "4", "5"))),
-    file.path(tmp, "f5_ord.arrow")
+    arrow::arrow_table(
+      c12 = arrow::Array$create(
+        factor(c("1", "2", "3", "4", "5"), levels = c("1", "2", "3", "4", "5")),
+        type = arrow::dictionary(arrow::int32(), arrow::utf8(), ordered = FALSE)
+      )
+    ),
+    file.path(tmp, "cols", "f5_ord.arrow"),
+    compression = "lz4"
   )
-  arrow::write_feather(data.frame(c0 = c(1, 2, 3, 4, 5)), file.path(tmp, "f5_scale.arrow"))
-  arrow::write_feather(data.frame("__base_row" = 0:4, check.names = FALSE), file.path(tmp, "rows.arrow"))
+  arrow::write_feather(arrow::arrow_table(c0 = c(1, 2, 3, 4, 5)), file.path(tmp, "cols", "f5_scale.arrow"), compression = "lz4")
+  arrow::write_feather(
+    arrow::arrow_table(`__base_row` = arrow::Array$create(0:4, type = arrow::int32())),
+    file.path(tmp, "rows", "rows.arrow"),
+    compression = "lz4"
+  )
 
-  av2 <- list(
-    format_version = "av2",
+  v3_view <- list(
+    format_version = "jasp-table-v3",
+    kind = "view",
     dataset_id = "ds-1",
+    dataset_uid = "uid-1",
+    revision = 0L,
     rows = 5L,
-    base_row_column = "__base_row",
-    base_row_path = file.path(tmp, "rows.arrow"),
-    token_map = stats::setNames(list("V1", "facFive"), c(v1_tok, f5_tok)),
+    row_rev = 0L,
     columns = list(
-      list(as = "scale",   blob_col = "c0",  field = paste0(v1_tok, "_scale"),   path = file.path(tmp, "v1.arrow"),       token = v1_tok),
-      list(as = "ordinal", blob_col = "c12", field = paste0(f5_tok, "_ordinal"), path = file.path(tmp, "f5_ord.arrow"),   token = f5_tok),
-      list(as = "scale",   blob_col = "c0",  field = paste0(f5_tok, "_scale"),   path = file.path(tmp, "f5_scale.arrow"), token = f5_tok)
+      list(
+        name = paste0(v1_tok, "_scale"),
+        display_name = "V1",
+        measure = "scale",
+        data_type = "float64",
+        nullable = TRUE,
+        col_hash = "h-v1",
+        blob = "cols/v1.arrow",
+        blob_col = "c0",
+        view = list(source_token = v1_tok, cast = "scale")
+      ),
+      list(
+        name = paste0(f5_tok, "_ordinal"),
+        display_name = "facFive",
+        measure = "ordinal",
+        data_type = "dictionary",
+        nullable = TRUE,
+        col_hash = "h-f5-ord",
+        blob = "cols/f5_ord.arrow",
+        blob_col = "c12",
+        levels = list("1", "2", "3", "4", "5"),
+        view = list(source_token = f5_tok, cast = "ordinal")
+      ),
+      list(
+        name = paste0(f5_tok, "_scale"),
+        display_name = "facFive",
+        measure = "scale",
+        data_type = "float64",
+        nullable = TRUE,
+        col_hash = "h-f5-scale",
+        blob = "cols/f5_scale.arrow",
+        blob_col = "c0",
+        view = list(source_token = f5_tok, cast = "scale")
+      )
+    ),
+    view = list(
+      view_id = "v-casts",
+      row_mask_hash = "rmh-casts",
+      base_row = list(
+        blob = "rows/rows.arrow",
+        blob_col = "__base_row",
+        base_rows = 5L,
+        base_row_rev = 0L
+      ),
+      spec = structure(list(), names = character(0))
     )
   )
   manifest <- file.path(tmp, "view.json")
-  jsonlite::write_json(av2, manifest, auto_unbox = TRUE)
+  jsonlite::write_json(v3_view, manifest, auto_unbox = TRUE)
 
   ds <- jasp_dataset(manifest, dataset_id = "ds-1")
   expect_identical(ds$resolve_cast(v1_tok, "scale"), v1_tok)
@@ -57,6 +111,7 @@ test_that("av2 dual-cast options resolve {value, types} to pre-cast columns with
     df <- data$select(c(opts$id, opts$values, opts$group))$to_data_frame()
     obs$is_num <- is.numeric(df[[opts$values]])
     obs$is_fac <- is.factor(df[[opts$group]])
+    obs$is_ord <- is.ordered(df[[opts$group]])
     obs$total  <- sum(df[[opts$values]])
     obs$disp   <- data$display_name(opts$values)
 
@@ -95,6 +150,7 @@ test_that("av2 dual-cast options resolve {value, types} to pre-cast columns with
   expect_identical(obs$rows[[1L]]$variable, paste0(f5_tok, "_scale"))
   expect_true(obs$is_num)
   expect_true(obs$is_fac)
+  expect_true(obs$is_ord)
   expect_equal(obs$total, 15)
   expect_identical(obs$disp, "facFive")
 

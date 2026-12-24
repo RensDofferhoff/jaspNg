@@ -102,6 +102,7 @@ export(run_worker)
 export(attach_dev_session)
 
 # 4-layer testing & validation
+export(jasp_test_dataset)
 export(jasp_make_encoded_dataset)
 export(expect_valid_document)
 export(expect_no_leaked_tokens)

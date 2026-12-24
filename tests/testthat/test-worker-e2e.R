@@ -26,9 +26,19 @@ test_that("run_worker speaks v1 NNG wire protocol end-to-end: register, streamin
   on.exit(try(nanonext::reap(ch_sock), silent = TRUE), add = TRUE)
 
   lib_paths <- .libPaths()
+  pkg_root <- tryCatch(
+    normalizePath(testthat::test_path("..", ".."), winslash = "/", mustWork = TRUE),
+    error = function(e) ""
+  )
+  load_stmt <- if (nzchar(pkg_root) && file.exists(file.path(pkg_root, "DESCRIPTION")) &&
+                   requireNamespace("pkgload", quietly = TRUE)) {
+    sprintf("pkgload::load_all(%s, quiet = TRUE)", deparse(pkg_root))
+  } else {
+    "library(jaspNg)"
+  }
   worker_code <- sprintf('
     .libPaths(%s)
-    library(jaspNg)
+    %s
 
     FastOpts <- jasp_options(var = opt_var())
     fast_an <- jasp_analysis(name = "FastJoin", options = FastOpts, input_mode = "multi") %%jasp%% function(datasets, opts) {
@@ -63,7 +73,7 @@ test_that("run_worker speaks v1 NNG wire protocol end-to-end: register, streamin
 
     mod <- jasp_module("TestMod", version = "0.1.0", analyses = list(FastJoin = fast_an, SlowAbortable = slow_an))
     run_worker(control_url = %s, modules = list(TestMod = mod), use_cache = FALSE)
-  ', paste(deparse(lib_paths), collapse = ""), deparse(ctrl_url))
+  ', paste(deparse(lib_paths), collapse = ""), load_stmt, deparse(ctrl_url))
   writeLines(worker_code, mod_script)
 
   rscript <- file.path(R.home("bin"), "Rscript")
@@ -81,6 +91,7 @@ test_that("run_worker speaks v1 NNG wire protocol end-to-end: register, streamin
   expect_equal(reg_msg$capabilities[[1L]]$kind, "analysis_ng")
   expect_equal(reg_msg$capabilities[[1L]]$name, "TestMod")
   expect_equal(reg_msg$environment$runtime, "r-ng")
+  expect_equal(reg_msg$environment$view_formats, list("jasp-table-v3"))
 
   nanonext::send(rep_sock, pack_frame(list(
     v = 1L,

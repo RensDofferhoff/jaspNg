@@ -1,16 +1,20 @@
 # Zero-copy Arrow dataset handles with enforced column projection, O(1) BLAKE3 fingerprinting,
-# av2/ds2/Feather support, and schema-gated D11 token decoding.
+# unified `jasp-table-v3` JSON manifest support (`dataset` & `view`), and schema-gated D11 decoding.
 
 .VIEW_CAST_SUFFIXES <- c("_scale", "_nominal", "_ordinal")
 .VALID_VIEW_CASTS <- c("scale", "nominal", "ordinal")
 .TOKEN_PREFIX <- "jasp_enc_hex_"
 .TOKEN_SUFFIX <- "_end"
-.VIEW_FORMAT_VERSION <- "av2"
-.DATASET_FORMAT_VERSION <- "ds2"
+.TABLE_FORMAT_VERSION <- "jasp-table-v3"
+.INLINE_LEVELS_THRESHOLD <- 256L
 .VALID_MEASURES <- c("scale", "ordinal", "nominal")
 .VALID_SEMANTICS <- c("currency", "percent", "fixed", "scientific", "unit")
+.VALID_TABLE_DATA_TYPES <- c(
+  "float64", "int64", "decimal128", "date32", "timestamp",
+  "time64", "duration", "boolean", "dictionary", "utf8"
+)
 
-.DS2_ARROW_TYPE_TO_WIRE <- c(
+.TABLE_ARROW_TYPE_TO_WIRE <- c(
   float64     = "float64",
   double      = "float64",
   float       = "float64",
@@ -40,6 +44,7 @@
   categorical = "categorical",
   utf8        = "text",
   large_utf8  = "text",
+  utf8_view   = "text",
   string      = "text",
   text        = "text"
 )
@@ -129,54 +134,159 @@
   list(data_type = "text", decimal_scale = NULL, arrow_tz = NULL, ordered_dict = FALSE)
 }
 
+.is_abs_path <- function(p) {
+  grepl("^(/|[A-Za-z]:[/\\\\]|\\\\\\\\)", p)
+}
+
+.resolve_manifest_blob_path <- function(raw_path, manifest_dir, allow_absolute = FALSE,
+                                        expected_ext = NULL, context = "blob") {
+  if (!is.character(raw_path) || length(raw_path) != 1L || is.na(raw_path) || !nzchar(raw_path)) {
+    stop(sprintf("Invalid empty %s path in manifest", context), call. = FALSE)
+  }
+  if (!is.null(expected_ext) && !endsWith(tolower(raw_path), tolower(expected_ext))) {
+    stop(sprintf("Unsafe %s path '%s': expected '%s' extension", context, raw_path, expected_ext),
+         call. = FALSE)
+  }
+  parts <- strsplit(raw_path, "[/\\\\]")[[1L]]
+  if (any(parts == "..")) {
+    stop(sprintf("Unsafe %s path '%s': parent directory traversal ('..') is forbidden", context, raw_path),
+         call. = FALSE)
+  }
+  if (.is_abs_path(raw_path)) {
+    if (!isTRUE(allow_absolute)) {
+      stop(sprintf("Absolute %s path '%s' is not permitted on kind='dataset' manifests", context, raw_path),
+           call. = FALSE)
+    }
+    return(normalizePath(raw_path, winslash = "/", mustWork = FALSE))
+  }
+  if (grepl("\\\\|:", raw_path)) {
+    stop(sprintf("Unsafe relative %s path '%s': backslashes and drive prefixes are forbidden", context, raw_path),
+         call. = FALSE)
+  }
+  normalizePath(file.path(manifest_dir, raw_path), winslash = "/", mustWork = FALSE)
+}
+
+.levels_blob_compact_json <- function(levels) {
+  lvls <- as.character(unlist(levels, use.names = FALSE))
+  as.character(jsonlite::toJSON(lvls, auto_unbox = FALSE))
+}
+
+.levels_blob_hash <- function(levels) {
+  compact_json <- .levels_blob_compact_json(levels)
+  raw_bytes <- charToRaw(enc2utf8(compact_json))
+  substr(jasp_blake3_chunks(list(charToRaw("jasp-levels-v1"), as.raw(0L), raw_bytes)), 1L, 24L)
+}
+
+.write_levels_blob <- function(base_dir, levels) {
+  compact_json <- .levels_blob_compact_json(levels)
+  raw_bytes <- charToRaw(enc2utf8(compact_json))
+  hash24 <- substr(jasp_blake3_chunks(list(charToRaw("jasp-levels-v1"), as.raw(0L), raw_bytes)), 1L, 24L)
+  rel_path <- paste0("meta/levels_", hash24, ".json")
+  abs_path <- file.path(base_dir, rel_path)
+  if (file.exists(abs_path)) return(rel_path)
+  dir.create(dirname(abs_path), recursive = TRUE, showWarnings = FALSE)
+  tmp_path <- file.path(dirname(abs_path), sprintf(".levels_%s.%d.tmp", hash24, Sys.getpid()))
+  writeBin(raw_bytes, tmp_path)
+  if (!file.rename(tmp_path, abs_path)) {
+    if (file.exists(abs_path)) {
+      unlink(tmp_path)
+    } else {
+      file.copy(tmp_path, abs_path, overwrite = TRUE)
+      unlink(tmp_path)
+    }
+  }
+  rel_path
+}
+
+.store_column_levels <- function(base_dir, levels) {
+  if (is.null(levels)) return(list(levels = NULL, levels_blob = NULL))
+  lvls <- as.character(unlist(levels, use.names = FALSE))
+  if (length(lvls) <= .INLINE_LEVELS_THRESHOLD) {
+    return(list(levels = I(as.list(lvls)), levels_blob = NULL))
+  }
+  rel_path <- .write_levels_blob(base_dir, lvls)
+  list(levels = NULL, levels_blob = rel_path)
+}
+
+.read_levels_blob_file <- function(abs_path) {
+  if (!file.exists(abs_path)) {
+    stop(sprintf("Levels blob file not found: '%s'", abs_path), call. = FALSE)
+  }
+  sz <- file.info(abs_path)$size
+  con <- file(abs_path, open = "rb")
+  raw_bytes <- tryCatch(
+    if (!is.na(sz) && sz > 0) readBin(con, what = "raw", n = sz) else raw(0),
+    finally = close(con)
+  )
+  txt <- rawToChar(raw_bytes)
+  Encoding(txt) <- "UTF-8"
+  parsed <- jsonlite::fromJSON(txt, simplifyVector = FALSE)
+  if (!is.list(parsed)) {
+    stop(sprintf("Levels blob '%s' must contain a JSON array of strings", abs_path), call. = FALSE)
+  }
+  if (length(parsed) == 0L) return(character(0))
+  as.character(unlist(parsed, use.names = FALSE))
+}
+
+.resolve_column_levels <- function(col_entry, manifest_dir, allow_absolute = FALSE) {
+  lvls_val <- col_entry[["levels"]]
+  blob_val <- col_entry[["levels_blob"]]
+  has_inline <- !is.null(lvls_val)
+  has_blob <- !is.null(blob_val)
+  if (has_inline && has_blob) {
+    stop(sprintf(
+      "Column '%s': `levels` and `levels_blob` are mutually exclusive",
+      as.character(col_entry[["name"]] %||% "<unknown>")
+    ), call. = FALSE)
+  }
+  if (has_inline) {
+    if (length(lvls_val) == 0L) return(character(0))
+    return(as.character(unlist(lvls_val, use.names = FALSE)))
+  }
+  if (has_blob) {
+    abs_path <- .resolve_manifest_blob_path(
+      blob_val,
+      manifest_dir,
+      allow_absolute = allow_absolute,
+      expected_ext = ".json",
+      context = "levels_blob"
+    )
+    return(.read_levels_blob_file(abs_path))
+  }
+  NULL
+}
+
 .column_meta_from_arrow_field <- function(field,
                                           name_override = NULL,
                                           display_name_override = NULL,
-                                          measure_override = NULL,
-                                          entry_overrides = NULL) {
+                                          measure_override = NULL) {
   meta <- as.list(field$metadata %||% list())
-  ov <- if (is.list(entry_overrides)) entry_overrides else list()
-  # `av2` manifests carry authoritative `jasp:*` metadata in `entry$metadata`,
-  # essential for zero-copy hardlinked `ds2` base blobs (`bg_*.arrow`) whose
-  # raw Arrow fields omit `jasp:*` metadata so metadata flips stay manifest-only.
-  if (is.list(ov$metadata) && length(ov$metadata) > 0L) {
-    for (mk in names(ov$metadata)) {
-      mv <- ov$metadata[[mk]]
-      if (is.character(mk) && nzchar(mk) && is.character(mv) && length(mv) == 1L) {
-        meta[[mk]] <- mv
-      }
-    }
-  }
 
   name <- name_override %||% field$name
   display_name <- display_name_override %||% .norm_nonempty_str(meta[["jasp:display_name"]]) %||% name
 
   cls <- .classify_arrow_type_r(field$type)
-  decimal_scale <- cls$decimal_scale %||% .norm_int(ov$decimal_scale)
+  decimal_scale <- cls$decimal_scale
 
   measure <- .norm_measure(meta[["jasp:measure"]]) %||%
     .norm_measure(meta[["jasp:type"]]) %||%
     .norm_measure(measure_override) %||%
     .default_measure_for_data_type(cls$data_type, ordered_dict = cls$ordered_dict)
 
-  semantic <- .norm_semantic(meta[["jasp:semantic"]]) %||% .norm_semantic(ov$semantic)
-  raw_cc <- .norm_nonempty_str(meta[["jasp:currency_code"]]) %||% .norm_nonempty_str(ov$currency_code)
+  semantic <- .norm_semantic(meta[["jasp:semantic"]])
+  raw_cc <- .norm_nonempty_str(meta[["jasp:currency_code"]])
   currency_code <- if (!is.null(raw_cc)) toupper(raw_cc) else NULL
 
-  timezone <- .norm_nonempty_str(meta[["jasp:timezone"]]) %||%
-    .norm_nonempty_str(ov$timezone) %||%
-    cls$arrow_tz
-
-  decimals <- .norm_nonneg_int(meta[["jasp:decimals"]]) %||% .norm_nonneg_int(ov$decimals)
-  raw_du <- .norm_nonempty_str(meta[["jasp:duration_unit"]]) %||% .norm_nonempty_str(ov$duration_unit)
+  timezone <- .norm_nonempty_str(meta[["jasp:timezone"]]) %||% cls$arrow_tz
+  decimals <- .norm_nonneg_int(meta[["jasp:decimals"]])
+  raw_du <- .norm_nonempty_str(meta[["jasp:duration_unit"]])
   duration_unit <- if (!is.null(raw_du)) tolower(raw_du) else NULL
 
   unit_label <- .norm_nonempty_str(meta[["jasp:unit"]]) %||%
-    .norm_nonempty_str(meta[["jasp:unit_label"]]) %||%
-    .norm_nonempty_str(ov$unit_label) %||%
-    .norm_nonempty_str(ov$unit)
+    .norm_nonempty_str(meta[["jasp:unit_label"]])
 
-  date_format <- .norm_nonempty_str(meta[["jasp:date_format"]]) %||% .norm_nonempty_str(ov$date_format)
+  date_format <- .norm_nonempty_str(meta[["jasp:date_format"]])
+  description <- .norm_nonempty_str(meta[["jasp:description"]])
 
   list(
     name          = name,
@@ -190,48 +300,56 @@
     decimal_scale = decimal_scale,
     duration_unit = duration_unit,
     unit_label    = unit_label,
-    date_format   = date_format
+    date_format   = date_format,
+    description   = description,
+    labels        = NULL,
+    empty_values  = NULL
   )
 }
 
-.column_meta_from_ds2_entry <- function(entry) {
-  extra <- if (is.list(entry$metadata)) entry$metadata else list()
-  phys <- as.character(entry$name)
-  disp <- .norm_nonempty_str(entry$display_name) %||%
-    .norm_nonempty_str(extra[["jasp:display_name"]]) %||%
-    phys
+.column_meta_from_table_column <- function(entry) {
+  phys <- as.character(entry[["name"]])
+  disp <- .norm_nonempty_str(entry[["display_name"]]) %||% phys
 
-  raw_atype <- tolower(trimws(as.character(entry$arrow_type %||% entry$data_type %||% "")))
-  data_type <- if (nzchar(raw_atype) && raw_atype %in% names(.DS2_ARROW_TYPE_TO_WIRE)) {
-    unname(.DS2_ARROW_TYPE_TO_WIRE[[raw_atype]])
+  raw_dt <- tolower(trimws(as.character(entry[["data_type"]] %||% "")))
+  data_type <- if (nzchar(raw_dt) && raw_dt %in% names(.TABLE_ARROW_TYPE_TO_WIRE)) {
+    unname(.TABLE_ARROW_TYPE_TO_WIRE[[raw_dt]])
   } else {
     "float64"
   }
-  ordered_dict <- isTRUE(entry$blob_dict_ordered)
 
-  measure <- .norm_measure(entry$level) %||%
-    .norm_measure(entry$measure) %||%
-    .norm_measure(entry$type) %||%
-    .norm_measure(extra[["jasp:measure"]]) %||%
-    .norm_measure(extra[["jasp:type"]]) %||%
-    .default_measure_for_data_type(data_type, ordered_dict = ordered_dict)
+  measure <- .norm_measure(entry[["measure"]]) %||% .default_measure_for_data_type(data_type)
+  fmt <- if (is.list(entry[["format"]])) entry[["format"]] else list()
 
-  semantic <- .norm_semantic(entry$semantic) %||% .norm_semantic(extra[["jasp:semantic"]])
-  raw_cc <- .norm_nonempty_str(entry$currency_code) %||% .norm_nonempty_str(extra[["jasp:currency_code"]])
+  semantic <- .norm_semantic(fmt[["semantic"]])
+  raw_cc <- .norm_nonempty_str(fmt[["currency_code"]])
   currency_code <- if (!is.null(raw_cc)) toupper(raw_cc) else NULL
 
-  timezone <- .norm_nonempty_str(entry$timezone) %||% .norm_nonempty_str(extra[["jasp:timezone"]])
-  decimals <- .norm_nonneg_int(entry$decimals) %||% .norm_nonneg_int(extra[["jasp:decimals"]])
-  decimal_scale <- .norm_int(entry$decimal_scale)
+  timezone <- .norm_nonempty_str(fmt[["timezone"]])
+  decimals <- .norm_nonneg_int(fmt[["decimals"]])
+  decimal_scale <- .norm_int(fmt[["decimal_scale"]])
 
-  raw_du <- .norm_nonempty_str(entry$duration_unit) %||% .norm_nonempty_str(extra[["jasp:duration_unit"]])
+  raw_du <- .norm_nonempty_str(fmt[["duration_unit"]])
   duration_unit <- if (!is.null(raw_du)) tolower(raw_du) else NULL
 
-  unit_label <- .norm_nonempty_str(entry$unit_label) %||%
-    .norm_nonempty_str(entry$unit) %||%
-    .norm_nonempty_str(extra[["jasp:unit"]])
+  unit_label <- .norm_nonempty_str(fmt[["unit_label"]])
+  date_format <- .norm_nonempty_str(fmt[["date_format"]])
+  description <- .norm_nonempty_str(entry[["description"]])
 
-  date_format <- .norm_nonempty_str(entry$date_format) %||% .norm_nonempty_str(extra[["jasp:date_format"]])
+  raw_labels <- entry[["labels"]]
+  labels <- if (is.list(raw_labels) && length(raw_labels) > 0L) {
+    lapply(raw_labels, as.character)
+  } else {
+    NULL
+  }
+
+  raw_ev <- entry[["empty_values"]]
+  empty_values <- if (!is.null(raw_ev) && length(raw_ev) > 0L) {
+    ev <- as.character(unlist(raw_ev, use.names = FALSE))
+    if (length(ev) > 0L) ev else NULL
+  } else {
+    NULL
+  }
 
   list(
     name          = phys,
@@ -245,7 +363,10 @@
     decimal_scale = decimal_scale,
     duration_unit = duration_unit,
     unit_label    = unit_label,
-    date_format   = date_format
+    date_format   = date_format,
+    description   = description,
+    labels        = labels,
+    empty_values  = empty_values
   )
 }
 
@@ -517,148 +638,120 @@ jasp_safe_lookup <- function(map, key, default = key) {
   do.call(arrow::arrow_table, out_cols)
 }
 
-.fingerprints_from_ds2 <- function(path, manifest, dataset_id, filter_hash) {
-  raw_cols <- manifest$columns
+.fingerprints_from_table_v3 <- function(path, manifest, dataset_id, filter_hash) {
+  kind <- manifest[["kind"]]
+  if (!is.character(kind) || length(kind) != 1L || !(kind %in% c("dataset", "view"))) {
+    stop(sprintf("Table manifest '%s' has invalid or missing kind '%s' (expected 'dataset' or 'view')",
+                 path, as.character(kind %||% "")), call. = FALSE)
+  }
+  is_view <- identical(kind, "view")
+  if (!is_view && !is.null(manifest[["view"]])) {
+    stop(sprintf("Table manifest '%s': kind='dataset' must not carry a 'view' block", path), call. = FALSE)
+  }
+  if (is_view && !is.null(manifest[["storage"]])) {
+    stop(sprintf("Table manifest '%s': kind='view' must not carry a 'storage' block", path), call. = FALSE)
+  }
+
+  raw_cols <- manifest[["columns"]]
   if (!is.list(raw_cols)) {
-    stop(sprintf("Dataset manifest '%s' missing 'columns' array", path), call. = FALSE)
-  }
-  ds_dir <- dirname(path)
-  ds_uid <- as.character(manifest$dataset_uid %||% "")
-  row_rev <- as.character(manifest$row_rev %||% 0L)
-
-  alias <- list()
-  display_aliases <- list()
-  token_to_display <- list()
-  column_paths <- list()
-  column_blob_cols <- list()
-  ordered_fields <- character(length(raw_cols))
-  phys_hashes <- list()
-  column_metas <- list()
-
-  for (i in seq_along(raw_cols)) {
-    entry <- raw_cols[[i]]
-    phys <- as.character(entry$name)
-    rel_blob <- as.character(entry$blob)
-    blob_col <- entry$blob_col
-    if (!is.character(blob_col) || length(blob_col) != 1L || !nzchar(blob_col)) {
-      stop(sprintf("Dataset manifest '%s' column '%s' missing 'blob_col'", path, phys), call. = FALSE)
-    }
-    blob_path <- normalizePath(file.path(ds_dir, rel_blob), winslash = "/", mustWork = FALSE)
-    column_paths[[phys]] <- blob_path
-    column_blob_cols[[phys]] <- blob_col
-    ordered_fields[i] <- phys
-    alias[[phys]] <- phys
-    column_metas[[phys]] <- .column_meta_from_ds2_entry(entry)
-
-    disp_raw <- entry$display_name
-    if (is.character(disp_raw) && length(disp_raw) == 1L && nzchar(disp_raw)) {
-      if (is.null(display_aliases[[disp_raw]])) display_aliases[[disp_raw]] <- phys
-      if (!identical(phys, disp_raw)) token_to_display[[phys]] <- disp_raw
-    }
-
-    crev <- as.character(entry$col_rev %||% 0L)
-    atype <- as.character(entry$arrow_type %||% "")
-    ctype <- as.character(entry$level %||% entry$type %||% "")
-    phys_hashes[[phys]] <- jasp_blake3_chunks(list(
-      charToRaw("jasp-basecol-v1"), as.raw(0L),
-      charToRaw(ds_uid), as.raw(0L),
-      charToRaw(row_rev), as.raw(0L),
-      charToRaw(phys), as.raw(0L),
-      charToRaw(atype), as.raw(0L),
-      charToRaw(ctype), as.raw(0L),
-      charToRaw(crev)
-    ))
+    stop(sprintf("Table manifest '%s' missing 'columns' array", path), call. = FALSE)
   }
 
-  for (disp in names(display_aliases)) {
-    if (is.null(alias[[disp]])) alias[[disp]] <- display_aliases[[disp]]
-  }
-
-  row_h <- jasp_blake3_chunks(list(
-    charToRaw("jasp-baserow-v1"), as.raw(0L),
-    charToRaw(ds_uid), as.raw(0L),
-    charToRaw(row_rev)
-  ))
-
-  col_hashes <- phys_hashes
-  for (logical_nm in names(alias)) {
-    phys <- alias[[logical_nm]]
-    if (!is.null(phys_hashes[[phys]])) col_hashes[[logical_nm]] <- phys_hashes[[phys]]
-  }
-
-  num_rows <- if (!is.null(manifest$rows)) as.integer(manifest$rows) else NULL
-  base_row_rev <- if (!is.null(manifest$row_rev)) as.integer(manifest$row_rev) else NULL
-
-  .new_fingerprints(
-    dataset_id = dataset_id,
-    row_structure_hash = row_h,
-    filter_hash = filter_hash,
-    col_hashes = col_hashes,
-    column_aliases = alias,
-    token_to_display = token_to_display,
-    base_row_column = NULL,
-    column_paths = column_paths,
-    column_blob_cols = column_blob_cols,
-    ordered_fields = ordered_fields,
-    base_row_path = NULL,
-    num_rows = num_rows,
-    base_rows = num_rows,
-    base_row_rev = base_row_rev,
-    column_metas = column_metas
-  )
-}
-
-.fingerprints_from_av2 <- function(path, manifest, dataset_id, filter_hash) {
-  raw_cols <- manifest$columns
-  if (!is.list(raw_cols)) {
-    stop(sprintf("View manifest '%s' missing 'columns' array", path), call. = FALSE)
-  }
-  raw_tmap <- manifest$token_map
-  token_map <- if (is.list(raw_tmap) && length(raw_tmap) > 0L) {
-    lapply(raw_tmap, as.character)
-  } else {
-    list()
-  }
-  brc_raw <- manifest$base_row_column
-  base_row_col <- if (is.character(brc_raw) && length(brc_raw) == 1L && nzchar(brc_raw)) brc_raw else NULL
-  brp_raw <- manifest$base_row_path
-  base_row_path <- if (is.character(brp_raw) && length(brp_raw) == 1L && nzchar(brp_raw)) brp_raw else NULL
+  manifest_dir <- dirname(path)
+  ds_uid <- as.character(manifest[["dataset_uid"]] %||% "")
+  row_rev_str <- as.character(manifest[["row_rev"]] %||% 0L)
 
   alias <- list()
   token_aliases <- list()
   display_aliases <- list()
   cast_aliases <- list()
   token_to_display <- list()
-  for (tk in names(token_map)) {
-    dv <- token_map[[tk]]
-    if (nzchar(dv)) token_to_display[[tk]] <- dv
-  }
   column_paths <- list()
   column_blob_cols <- list()
   ordered_fields <- character(length(raw_cols))
-  av2_entries <- list()
+  phys_hashes <- list()
+  column_metas <- list()
+  column_entries <- list()
 
   for (i in seq_along(raw_cols)) {
     entry <- raw_cols[[i]]
-    phys <- as.character(entry$field)
-    blob_path <- as.character(entry$path)
-    blob_col <- entry$blob_col
-    if (!is.character(blob_col) || length(blob_col) != 1L || !nzchar(blob_col)) {
-      stop(sprintf("View manifest '%s' column '%s' missing 'blob_col'", path, phys), call. = FALSE)
+    phys <- as.character(entry[["name"]] %||% "")
+    if (!nzchar(phys)) {
+      stop(sprintf("Table manifest '%s' column %d missing 'name'", path, i), call. = FALSE)
     }
+
+    if (!is.null(entry[["levels"]]) && !is.null(entry[["levels_blob"]])) {
+      stop(sprintf("Table manifest '%s' column '%s': `levels` and `levels_blob` are mutually exclusive",
+                   path, phys), call. = FALSE)
+    }
+    if (is_view) {
+      if (!is.null(entry[["storage"]])) {
+        stop(sprintf("Table manifest '%s': kind='view' column '%s' must not carry 'storage'", path, phys),
+             call. = FALSE)
+      }
+      if (!is.null(entry[["labels"]])) {
+        stop(sprintf("Table manifest '%s': kind='view' column '%s' must not carry 'labels'", path, phys),
+             call. = FALSE)
+      }
+      if (!is.null(entry[["empty_values"]])) {
+        stop(sprintf("Table manifest '%s': kind='view' column '%s' must not carry 'empty_values'", path, phys),
+             call. = FALSE)
+      }
+    } else if (!is.null(entry[["view"]])) {
+      stop(sprintf("Table manifest '%s': kind='dataset' column '%s' must not carry 'view'", path, phys),
+           call. = FALSE)
+    }
+
+    blob_col <- entry[["blob_col"]]
+    if (!is.character(blob_col) || length(blob_col) != 1L || !nzchar(blob_col)) {
+      stop(sprintf("Table manifest '%s' column '%s' missing 'blob_col'", path, phys), call. = FALSE)
+    }
+    blob_path <- .resolve_manifest_blob_path(
+      entry[["blob"]],
+      manifest_dir,
+      allow_absolute = is_view,
+      expected_ext = ".arrow",
+      context = sprintf("column '%s' blob", phys)
+    )
+    if (!is.null(entry[["levels_blob"]])) {
+      # Validate levels_blob path eagerly; read JSON lazily on column access (O(1) FDs).
+      .resolve_manifest_blob_path(
+        entry[["levels_blob"]],
+        manifest_dir,
+        allow_absolute = is_view,
+        expected_ext = ".json",
+        context = sprintf("column '%s' levels_blob", phys)
+      )
+    }
+
+    col_hash <- .norm_nonempty_str(entry[["col_hash"]])
+    if (is.null(col_hash)) {
+      stop(sprintf("Table manifest '%s' column '%s' missing 'col_hash'", path, phys), call. = FALSE)
+    }
+
     column_paths[[phys]] <- blob_path
     column_blob_cols[[phys]] <- blob_col
     ordered_fields[i] <- phys
     alias[[phys]] <- phys
-    av2_entries[[phys]] <- entry
+    phys_hashes[[phys]] <- col_hash
+    column_metas[[phys]] <- .column_meta_from_table_column(entry)
+    column_entries[[phys]] <- entry
 
-    raw_cast <- entry[["as"]]
-    cast_as <- if (is.character(raw_cast) && length(raw_cast) == 1L && raw_cast %in% .VALID_VIEW_CASTS) {
+    disp <- column_metas[[phys]][["display_name"]]
+    if (!identical(phys, disp)) {
+      token_to_display[[phys]] <- disp
+    }
+
+    col_view <- if (is.list(entry[["view"]])) entry[["view"]] else NULL
+    raw_cast <- if (!is.null(col_view)) .norm_nonempty_str(col_view[["cast"]]) else NULL
+    cast_as <- if (!is.null(raw_cast) && raw_cast %in% .VALID_VIEW_CASTS) {
       raw_cast
+    } else if (identical(raw_cast, "native")) {
+      column_metas[[phys]][["measure"]]
     } else {
       NULL
     }
-    if (is.null(cast_as)) {
+    if (is.null(cast_as) && is_view) {
       for (suf in .VIEW_CAST_SUFFIXES) {
         if (endsWith(phys, suf)) {
           cast_as <- substring(suf, 2L)
@@ -667,34 +760,36 @@ jasp_safe_lookup <- function(map, key, default = key) {
       }
     }
 
-    tok <- entry$token
-    base_tok <- if (is.character(tok) && length(tok) == 1L && nzchar(tok)) tok else NULL
-    if (is.null(base_tok)) {
+    base_tok <- if (!is.null(col_view)) .norm_nonempty_str(col_view[["source_token"]]) else NULL
+    if (is.null(base_tok) && is_view) {
       for (suf in .VIEW_CAST_SUFFIXES) {
         if (endsWith(phys, suf)) {
-          cand <- substr(phys, 1L, nchar(phys) - nchar(suf))
-          if (length(token_map) == 0L || !is.null(token_map[[cand]])) {
-            base_tok <- cand
-          }
+          base_tok <- substr(phys, 1L, nchar(phys) - nchar(suf))
           break
         }
       }
     }
 
     if (!is.null(base_tok)) {
-      disp <- token_map[[base_tok]]
-      if (!is.null(disp) && nzchar(disp)) {
-        if (is.null(display_aliases[[disp]])) display_aliases[[disp]] <- phys
-        token_to_display[[phys]] <- disp
-        if (!is.null(cast_as)) {
-          if (is.null(cast_aliases[[disp]])) cast_aliases[[disp]] <- list()
-          if (is.null(cast_aliases[[disp]][[cast_as]])) cast_aliases[[disp]][[cast_as]] <- phys
-        }
+      if (!identical(base_tok, disp) && is.null(token_to_display[[base_tok]])) {
+        token_to_display[[base_tok]] <- disp
       }
-      if (is.null(token_aliases[[base_tok]])) token_aliases[[base_tok]] <- phys
+      if (is.null(token_aliases[[base_tok]])) {
+        token_aliases[[base_tok]] <- phys
+      }
       if (!is.null(cast_as)) {
         if (is.null(cast_aliases[[base_tok]])) cast_aliases[[base_tok]] <- list()
-        cast_aliases[[base_tok]][[cast_as]] <- phys
+        if (is.null(cast_aliases[[base_tok]][[cast_as]])) cast_aliases[[base_tok]][[cast_as]] <- phys
+      }
+    }
+
+    if (nzchar(disp)) {
+      if (is.null(display_aliases[[disp]])) {
+        display_aliases[[disp]] <- phys
+      }
+      if (!is.null(cast_as)) {
+        if (is.null(cast_aliases[[disp]])) cast_aliases[[disp]] <- list()
+        if (is.null(cast_aliases[[disp]][[cast_as]])) cast_aliases[[disp]][[cast_as]] <- phys
       }
     }
   }
@@ -706,43 +801,40 @@ jasp_safe_lookup <- function(map, key, default = key) {
     if (is.null(alias[[disp]])) alias[[disp]] <- display_aliases[[disp]]
   }
 
-  rmh <- manifest$row_mask_hash
-  raw_ch <- manifest$col_hashes
-  phys_hashes <- list()
-  has_precomputed <- is.character(rmh) && length(rmh) == 1L && nzchar(rmh) &&
-    is.list(raw_ch) &&
-    all(vapply(ordered_fields, function(f) {
-      v <- raw_ch[[f]]
-      is.character(v) && length(v) == 1L && nzchar(v)
-    }, logical(1L)))
+  num_rows <- if (!is.null(manifest[["rows"]])) as.integer(manifest[["rows"]]) else NULL
+  base_row_col <- NULL
+  base_row_path <- NULL
+  base_rows <- num_rows
+  base_row_rev <- if (!is.null(manifest[["row_rev"]])) as.integer(manifest[["row_rev"]]) else NULL
+  row_h <- NULL
 
-  if (has_precomputed) {
-    row_h <- rmh
-    for (f in ordered_fields) phys_hashes[[f]] <- as.character(raw_ch[[f]])
-    if (!is.null(base_row_col) && is.character(raw_ch[[base_row_col]]) && nzchar(raw_ch[[base_row_col]])) {
-      phys_hashes[[base_row_col]] <- as.character(raw_ch[[base_row_col]])
+  man_view <- manifest[["view"]]
+  if (is_view && is.list(man_view)) {
+    rmh <- .norm_nonempty_str(man_view[["row_mask_hash"]])
+    if (!is.null(rmh)) row_h <- rmh
+    br <- man_view[["base_row"]]
+    if (is.list(br)) {
+      base_row_col <- .norm_nonempty_str(br[["blob_col"]])
+      if (!is.null(.norm_nonempty_str(br[["blob"]]))) {
+        base_row_path <- .resolve_manifest_blob_path(
+          br[["blob"]],
+          manifest_dir,
+          allow_absolute = TRUE,
+          expected_ext = ".arrow",
+          context = "view.base_row.blob"
+        )
+      }
+      if (!is.null(br[["base_rows"]])) base_rows <- as.integer(br[["base_rows"]])
+      if (!is.null(br[["base_row_rev"]])) base_row_rev <- as.integer(br[["base_row_rev"]])
     }
-  } else {
-    specs <- lapply(ordered_fields, function(f) {
-      list(path = column_paths[[f]], blob_col = column_blob_cols[[f]], out_name = f)
-    })
-    tbl <- .read_blobs_arrow(specs)
-    sch <- tbl$schema
-    for (i in seq_along(ordered_fields)) {
-      f <- ordered_fields[i]
-      phys_hashes[[f]] <- .hash_arrow_column_fallback(tbl[[i]], sch$field(i - 1L))
-    }
-    nrows <- as.integer(manifest$rows %||% 0L)
-    rh_chunks <- list(charToRaw(paste0("rows:", nrows)))
-    if (!is.null(base_row_col) && !is.null(base_row_path)) {
-      br_tbl <- .read_blobs_arrow(list(list(path = base_row_path, blob_col = base_row_col, out_name = base_row_col)))
-      br_hash <- .hash_arrow_column_fallback(br_tbl[[1L]], br_tbl$schema$field(0L))
-      phys_hashes[[base_row_col]] <- br_hash
-      rh_chunks[[length(rh_chunks) + 1L]] <- as.raw(0L)
-      rh_chunks[[length(rh_chunks) + 1L]] <- charToRaw("baserow:")
-      rh_chunks[[length(rh_chunks) + 1L]] <- charToRaw(br_hash)
-    }
-    row_h <- jasp_blake3_chunks(rh_chunks)
+  }
+
+  if (is.null(row_h)) {
+    row_h <- jasp_blake3_chunks(list(
+      charToRaw("jasp-baserow-v1"), as.raw(0L),
+      charToRaw(ds_uid), as.raw(0L),
+      charToRaw(row_rev_str)
+    ))
   }
 
   col_hashes <- phys_hashes
@@ -750,10 +842,6 @@ jasp_safe_lookup <- function(map, key, default = key) {
     phys <- alias[[logical_nm]]
     if (!is.null(phys_hashes[[phys]])) col_hashes[[logical_nm]] <- phys_hashes[[phys]]
   }
-
-  num_rows <- if (!is.null(manifest$rows)) as.integer(manifest$rows) else NULL
-  base_rows <- if (!is.null(manifest$base_rows)) as.integer(manifest$base_rows) else num_rows
-  base_row_rev <- if (!is.null(manifest$base_row_rev)) as.integer(manifest$base_row_rev) else NULL
 
   .new_fingerprints(
     dataset_id = dataset_id,
@@ -771,21 +859,22 @@ jasp_safe_lookup <- function(map, key, default = key) {
     base_rows = base_rows,
     base_row_rev = base_row_rev,
     cast_aliases = cast_aliases,
-    av2_col_entries = av2_entries
+    column_metas = column_metas,
+    column_entries = column_entries,
+    manifest_dir = manifest_dir,
+    manifest_kind = kind
   )
 }
 
 .fingerprints_from_arrow <- function(path, dataset_id = "ds-1", filter_hash = "") {
-  if (grepl("\\.(json|av2|ds2)$", path, ignore.case = TRUE)) {
+  if (grepl("\\.json$", path, ignore.case = TRUE)) {
     manifest <- jsonlite::fromJSON(path, simplifyVector = FALSE)
     fmt <- manifest$format_version %||% manifest$format
-    if (identical(fmt, .VIEW_FORMAT_VERSION)) {
-      return(.fingerprints_from_av2(path, manifest, dataset_id, filter_hash))
+    if (identical(fmt, .TABLE_FORMAT_VERSION)) {
+      return(.fingerprints_from_table_v3(path, manifest, dataset_id, filter_hash))
     }
-    if (identical(fmt, .DATASET_FORMAT_VERSION)) {
-      return(.fingerprints_from_ds2(path, manifest, dataset_id, filter_hash))
-    }
-    stop(sprintf("Unsupported manifest format_version '%s' in '%s'", as.character(fmt %||% ""), path),
+    stop(sprintf("Unsupported manifest format_version '%s' in '%s' (expected '%s')",
+                 as.character(fmt %||% ""), path, .TABLE_FORMAT_VERSION),
          call. = FALSE)
   }
 
@@ -915,7 +1004,9 @@ jasp_safe_lookup <- function(map, key, default = key) {
                               num_rows, base_rows, base_row_rev,
                               cast_aliases = list(),
                               column_metas = list(),
-                              av2_col_entries = list()) {
+                              column_entries = list(),
+                              manifest_dir = NULL,
+                              manifest_kind = NULL) {
   fp <- new.env(parent = emptyenv())
   fp$dataset_id <- dataset_id
   fp$row_structure_hash <- row_structure_hash
@@ -933,7 +1024,10 @@ jasp_safe_lookup <- function(map, key, default = key) {
   fp$base_rows <- base_rows
   fp$base_row_rev <- base_row_rev
   fp$column_metas <- column_metas
-  fp$.av2_col_entries <- av2_col_entries
+  fp$.column_entries <- column_entries
+  fp$.manifest_dir <- manifest_dir
+  fp$.manifest_kind <- manifest_kind
+  fp$.levels_cache <- new.env(parent = emptyenv())
   fp$.token_regex <- NULL
   fp$.token_regex_ready <- FALSE
 
@@ -944,31 +1038,23 @@ jasp_safe_lookup <- function(map, key, default = key) {
     phys <- fp$resolve_physical(as.character(col)[1L])
     cached <- fp$column_metas[[phys]]
     if (!is.null(cached)) return(cached)
-    bpath <- fp$column_paths[[phys]]
-    bcol <- fp$column_blob_cols[[phys]]
-    if (!is.null(bpath) && nzchar(bpath) && !is.null(bcol) && nzchar(bcol)) {
-      rf <- arrow::ReadableFile$create(bpath)
-      on.exit(try(rf$close(), silent = TRUE), add = TRUE)
-      sch <- arrow::RecordBatchFileReader$create(rf)$schema
-      fld <- tryCatch(sch$GetFieldByName(bcol), error = function(e) NULL)
-      if (is.null(fld)) {
-        stop(sprintf("Blob '%s' missing column '%s'", bpath, bcol), call. = FALSE)
-      }
-      entry <- fp$.av2_col_entries[[phys]]
-      disp <- fp$display_name(phys)
-      raw_as <- if (is.list(entry)) entry[["as"]] else NULL
-      meta <- .column_meta_from_arrow_field(
-        fld,
-        name_override = phys,
-        display_name_override = if (!identical(disp, phys)) disp else NULL,
-        measure_override = if (is.character(raw_as) && length(raw_as) == 1L) raw_as else NULL,
-        entry_overrides = entry
-      )
-      fp$column_metas[[phys]] <- meta
-      return(meta)
-    }
     stop(sprintf("Column '%s' not found in dataset '%s'", as.character(col)[1L], fp$dataset_id),
          call. = FALSE)
+  }
+  fp$column_levels <- function(col) {
+    phys <- fp$resolve_physical(as.character(col)[1L])
+    if (exists(phys, envir = fp$.levels_cache, inherits = FALSE)) {
+      return(get(phys, envir = fp$.levels_cache, inherits = FALSE))
+    }
+    entry <- fp$.column_entries[[phys]]
+    if (is.null(entry)) return(NULL)
+    lvls <- .resolve_column_levels(
+      entry,
+      fp$.manifest_dir,
+      allow_absolute = identical(fp$.manifest_kind, "view")
+    )
+    assign(phys, lvls, envir = fp$.levels_cache)
+    lvls
   }
   fp$resolve_cast <- function(col, cast) {
     if (!is.character(col) || length(col) != 1L || !nzchar(col)) return(col)
@@ -1112,12 +1198,25 @@ jasp_safe_lookup <- function(map, key, default = key) {
   do.call(arrow::arrow_table, cols)
 }
 
-.normalize_df_temporal_columns <- function(df, fp) {
+.normalize_df_columns <- function(df, fp) {
   for (nm in names(df)) {
     if (identical(nm, "__row_id")) next
     vec <- df[[nm]]
-    if (inherits(vec, "POSIXct")) {
-      meta <- tryCatch(fp$column_meta(nm), error = function(e) NULL)
+    meta <- tryCatch(fp$column_meta(nm), error = function(e) NULL)
+    if (!is.null(meta) && identical(meta$data_type, "categorical")) {
+      resolved_levels <- tryCatch(fp$column_levels(nm), error = function(e) NULL)
+      is_ord <- identical(meta$measure, "ordinal")
+      if (!is.null(resolved_levels)) {
+        if (is.factor(vec) && identical(levels(vec), resolved_levels)) {
+          class(vec) <- if (is_ord) c("ordered", "factor") else "factor"
+        } else {
+          vec <- factor(as.character(vec), levels = resolved_levels, ordered = is_ord)
+        }
+      } else if (is.factor(vec)) {
+        class(vec) <- if (is_ord) c("ordered", "factor") else "factor"
+      }
+      df[[nm]] <- vec
+    } else if (inherits(vec, "POSIXct")) {
       tz_meta <- if (!is.null(meta)) meta$timezone else NULL
       if (!is.null(tz_meta) && nzchar(tz_meta)) {
         attr(vec, "tzone") <- tz_meta
@@ -1198,7 +1297,7 @@ jasp_dataset_view <- function(path, fingerprints, columns) {
     if (tbl$num_columns == 0L) {
       return(structure(list(), class = "data.frame", row.names = c(NA_integer_, as.integer(v$num_rows))))
     }
-    .normalize_df_temporal_columns(as.data.frame(tbl), v$.fingerprints)
+    .normalize_df_columns(as.data.frame(tbl), v$.fingerprints)
   }
 
   v$to_tibble <- function(include_row_id = FALSE) {
@@ -1221,7 +1320,8 @@ jasp_dataset_view <- function(path, fingerprints, columns) {
   v
 }
 
-#' Construct a `jasp_dataset` backed by an `av2` manifest, `ds2` manifest, or Arrow/Feather file.
+#' Construct a `jasp_dataset` backed by a `jasp-table-v3` JSON manifest (`dataset` or `view`)
+#' or standalone Arrow/Feather file.
 #' @export
 jasp_dataset <- function(path, fingerprints = NULL, dataset_id = "ds-1", filter_hash = "") {
   norm_path <- normalizePath(path, winslash = "/", mustWork = FALSE)
@@ -1272,7 +1372,7 @@ jasp_dataset <- function(path, fingerprints = NULL, dataset_id = "ds-1", filter_
     if (tbl$num_columns == 0L) {
       return(structure(list(), class = "data.frame", row.names = c(NA_integer_, as.integer(ds$num_rows))))
     }
-    df <- .normalize_df_temporal_columns(as.data.frame(tbl), fp)
+    df <- .normalize_df_columns(as.data.frame(tbl), fp)
     if (isTRUE(display_names) && length(fp$token_to_display) > 0L) {
       used <- character(0)
       new_names <- names(df)

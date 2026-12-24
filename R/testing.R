@@ -21,69 +21,348 @@
   paste0(.TOKEN_PREFIX, paste(sprintf("%02x", as.integer(raw_b)), collapse = ""), .TOKEN_SUFFIX)
 }
 
-#' Build a realistic `av2` clumped-blob manifest with D11 `jasp_enc_hex_*` tokens for tests.
-#' Returns `list(dataset = jasp_dataset, display_to_token = named_chr)`.
+.r_vec_to_v3_blob_column <- function(vec, dest_dir,
+                                      measure_override = NULL,
+                                      format_override = NULL,
+                                      coerce_chr_to_factor = TRUE) {
+  fmt <- if (is.list(format_override)) format_override else list()
+  if (inherits(vec, "POSIXlt")) vec <- as.POSIXct(vec)
+
+  if (inherits(vec, "Array") || inherits(vec, "ChunkedArray")) {
+    arr <- if (inherits(vec, "ChunkedArray")) arrow::as_arrow_array(vec) else vec
+    cls <- .classify_arrow_type_r(arr$type)
+    t_str <- arr$type$ToString()
+    data_type <- if (startsWith(t_str, "dictionary")) {
+      "dictionary"
+    } else if (grepl("^decimal(128|256)?\\(", t_str)) {
+      "decimal128"
+    } else if (grepl("^date(32|64)", t_str)) {
+      "date32"
+    } else if (grepl("^timestamp\\[", t_str)) {
+      "timestamp"
+    } else if (grepl("^time(32|64)", t_str)) {
+      "time64"
+    } else if (grepl("^duration\\[", t_str)) {
+      "duration"
+    } else if (identical(t_str, "bool")) {
+      "boolean"
+    } else if (grepl("^u?int(8|16|32|64)$", t_str)) {
+      "int64"
+    } else if (t_str %in% c("double", "float", "halffloat")) {
+      "float64"
+    } else {
+      "utf8"
+    }
+    lvls <- if (identical(data_type, "dictionary")) {
+      v <- arr$as_vector()
+      if (is.factor(v)) levels(v) else NULL
+    } else {
+      NULL
+    }
+    measure <- measure_override %||% .default_measure_for_data_type(cls$data_type, ordered_dict = cls$ordered_dict)
+    norm_fmt <- .normalize_column_format(fmt, decimal_scale = cls$decimal_scale, timezone = cls$arrow_tz)
+    stored <- .store_column_levels(dest_dir, lvls)
+    return(list(
+      array       = arr,
+      data_type   = data_type,
+      measure     = measure,
+      format      = norm_fmt,
+      levels      = stored[["levels"]],
+      levels_blob = stored[["levels_blob"]]
+    ))
+  }
+
+  if (inherits(vec, "Date")) {
+    arr <- arrow::Array$create(vec, type = arrow::date32())
+    return(list(
+      array       = arr,
+      data_type   = "date32",
+      measure     = measure_override %||% "scale",
+      format      = .normalize_column_format(fmt),
+      levels      = NULL,
+      levels_blob = NULL
+    ))
+  }
+  if (inherits(vec, "POSIXct")) {
+    tz <- attr(vec, "tzone")
+    tz <- if (is.character(tz) && length(tz) >= 1L && !is.na(tz[1L]) && nzchar(tz[1L])) tz[1L] else ""
+    dt <- if (nzchar(tz)) arrow::timestamp("us", timezone = tz) else arrow::timestamp("us")
+    arr <- arrow::Array$create(vec, type = dt)
+    return(list(
+      array       = arr,
+      data_type   = "timestamp",
+      measure     = measure_override %||% "scale",
+      format      = .normalize_column_format(fmt, timezone = if (nzchar(tz)) tz else NULL),
+      levels      = NULL,
+      levels_blob = NULL
+    ))
+  }
+  if (inherits(vec, "hms")) {
+    arr <- arrow::Array$create(vec, type = arrow::time64("us"))
+    return(list(
+      array       = arr,
+      data_type   = "time64",
+      measure     = measure_override %||% "ordinal",
+      format      = .normalize_column_format(fmt),
+      levels      = NULL,
+      levels_blob = NULL
+    ))
+  }
+  if (inherits(vec, "difftime")) {
+    secs <- as.difftime(as.numeric(vec, units = "secs"), units = "secs")
+    arr <- arrow::Array$create(secs, type = arrow::duration("us"))
+    return(list(
+      array       = arr,
+      data_type   = "duration",
+      measure     = measure_override %||% "scale",
+      format      = .normalize_column_format(fmt),
+      levels      = NULL,
+      levels_blob = NULL
+    ))
+  }
+  if (inherits(vec, "integer64") || is.integer(vec)) {
+    arr <- arrow::Array$create(vec, type = arrow::int64())
+    return(list(
+      array       = arr,
+      data_type   = "int64",
+      measure     = measure_override %||% "scale",
+      format      = .normalize_column_format(fmt),
+      levels      = NULL,
+      levels_blob = NULL
+    ))
+  }
+  if (is.factor(vec) || (is.character(vec) && isTRUE(coerce_chr_to_factor))) {
+    fac <- if (is.factor(vec)) vec else factor(vec)
+    lvls <- levels(fac)
+    eff_measure <- measure_override %||% if (is.ordered(fac)) "ordinal" else "nominal"
+    arr <- arrow::Array$create(
+      fac,
+      type = arrow::dictionary(arrow::int32(), arrow::utf8(), ordered = is.ordered(fac))
+    )
+    stored <- .store_column_levels(dest_dir, lvls)
+    return(list(
+      array       = arr,
+      data_type   = "dictionary",
+      measure     = eff_measure,
+      format      = .normalize_column_format(fmt),
+      levels      = stored[["levels"]],
+      levels_blob = stored[["levels_blob"]]
+    ))
+  }
+  if (is.character(vec)) {
+    arr <- arrow::Array$create(vec, type = arrow::utf8())
+    return(list(
+      array       = arr,
+      data_type   = "utf8",
+      measure     = measure_override %||% "nominal",
+      format      = .normalize_column_format(fmt),
+      levels      = NULL,
+      levels_blob = NULL
+    ))
+  }
+  if (is.logical(vec)) {
+    arr <- arrow::Array$create(vec, type = arrow::boolean())
+    return(list(
+      array       = arr,
+      data_type   = "boolean",
+      measure     = measure_override %||% "nominal",
+      format      = .normalize_column_format(fmt),
+      levels      = NULL,
+      levels_blob = NULL
+    ))
+  }
+  arr <- arrow::Array$create(as.double(vec), type = arrow::float64())
+  list(
+    array       = arr,
+    data_type   = "float64",
+    measure     = measure_override %||% "scale",
+    format      = .normalize_column_format(fmt),
+    levels      = NULL,
+    levels_blob = NULL
+  )
+}
+
+#' Build a real `jasp-table-v3` JSON manifest (`kind = "dataset"` or `"view"`) + pure `.arrow`
+#' blob(s) (with automatic `meta/levels_<blake3_24>.json` spill when `length(levels) > 256`).
+#'
+#' Returns a `jasp_dataset` handle (with `attr(ds, "manifest_path")` and
+#' `attr(ds, "display_to_token")` when `encoded = TRUE`).
 #' @export
-jasp_make_encoded_dataset <- function(df, dest_dir, dataset_id = "test-ds") {
+jasp_test_dataset <- function(df, dest_dir, dataset_id = "test-ds",
+                              kind = c("dataset", "view"), encoded = FALSE,
+                              measures = NULL, formats = NULL, descriptions = NULL,
+                              labels = NULL, empty_values = NULL,
+                              coerce_chr_to_factor = isTRUE(encoded)) {
+  kind <- match.arg(kind)
+  is_view <- identical(kind, "view")
   dir.create(dest_dir, recursive = TRUE, showWarnings = FALSE)
   cols_dir <- file.path(dest_dir, "cols")
-  rows_dir <- file.path(dest_dir, "rows")
   dir.create(cols_dir, recursive = TRUE, showWarnings = FALSE)
-  dir.create(rows_dir, recursive = TRUE, showWarnings = FALSE)
-  blob_path <- normalizePath(file.path(cols_dir, "g_0.arrow"), winslash = "/", mustWork = FALSE)
-  row_path  <- normalizePath(file.path(rows_dir, "r_0.arrow"), winslash = "/", mustWork = FALSE)
+  if (is_view) {
+    dir.create(file.path(dest_dir, "rows"), recursive = TRUE, showWarnings = FALSE)
+  }
 
-  blob_cols <- list()
-  columns_meta <- list()
-  token_map <- list()
-  display_to_token <- character(0)
-
+  n_rows <- if (is.data.frame(df)) nrow(df) else if (length(df) > 0L) length(df[[1L]]) else 0L
   col_names <- names(df)
+  if (is.null(col_names)) col_names <- character(0)
+
+  blob_arrays <- list()
+  blob_fields <- list()
+  columns_meta <- list()
+  display_to_token <- character(0)
+  ds_uid <- paste0("uid-", dataset_id)
+
   for (i in seq_along(col_names)) {
     nm <- col_names[i]
-    tok <- .d11_encode_name(nm)
-    token_map[[tok]] <- nm
+    tok <- if (isTRUE(encoded)) .d11_encode_name(nm) else nm
     display_to_token[[nm]] <- tok
     vec <- df[[nm]]
-    if (is.character(vec) || is.factor(vec)) {
-      vec <- if (is.factor(vec)) vec else factor(vec)
-      level <- if (is.ordered(vec)) "ordinal" else "nominal"
-    } else {
-      level <- "scale"
-    }
     bcol <- paste0("c", i - 1L)
-    blob_cols[[bcol]] <- vec
-    columns_meta[[i]] <- list(
-      field    = paste0(tok, "_", level),
-      token    = tok,
-      as       = level,
-      path     = blob_path,
-      blob_col = bcol
+    conv <- .r_vec_to_v3_blob_column(
+      vec,
+      dest_dir = dest_dir,
+      measure_override = if (!is.null(measures)) measures[[nm]] else NULL,
+      format_override = if (!is.null(formats)) formats[[nm]] else NULL,
+      coerce_chr_to_factor = coerce_chr_to_factor
+    )
+    blob_arrays[[bcol]] <- conv$array
+    blob_fields[[i]] <- arrow::field(bcol, conv$array$type)
+
+    phys_name <- if (is_view && isTRUE(encoded)) paste0(tok, "_", conv$measure) else tok
+    sink <- arrow::BufferOutputStream$create()
+    arrow::write_feather(
+      arrow::arrow_table(col = conv$array, schema = arrow::schema(arrow::field("col", conv$array$type))),
+      sink,
+      compression = "uncompressed"
+    )
+    col_hash <- jasp_blake3_chunks(list(
+      charToRaw("jasp-testcol-v3"), as.raw(0L),
+      charToRaw(ds_uid), as.raw(0L),
+      charToRaw(phys_name), as.raw(0L),
+      charToRaw(conv$data_type), as.raw(0L),
+      charToRaw(conv$measure), as.raw(0L),
+      charToRaw(enc2utf8(jasp_to_json(conv[["format"]]))), as.raw(0L),
+      charToRaw(enc2utf8(jasp_to_json(conv[["levels"]]))), as.raw(0L),
+      charToRaw(conv[["levels_blob"]] %||% ""), as.raw(0L),
+      as.raw(sink$finish()$data())
+    ))
+
+    col_entry <- list(
+      name         = phys_name,
+      display_name = nm,
+      measure      = conv[["measure"]],
+      data_type    = conv[["data_type"]],
+      nullable     = TRUE,
+      col_hash     = col_hash,
+      blob         = "cols/g_0.arrow",
+      blob_col     = bcol
+    )
+    if (!is.null(conv[["format"]]) && length(conv[["format"]]) > 0L) col_entry$format <- conv[["format"]]
+    if (!is.null(conv[["levels"]])) col_entry$levels <- conv[["levels"]]
+    if (!is.null(conv[["levels_blob"]])) col_entry$levels_blob <- conv[["levels_blob"]]
+    if (!is.null(descriptions) && !is.null(descriptions[[nm]])) {
+      col_entry$description <- as.character(descriptions[[nm]])[1L]
+    }
+    if (!is_view) {
+      if (!is.null(labels) && !is.null(labels[[nm]]) && length(labels[[nm]]) > 0L) {
+        col_entry$labels <- as.list(labels[[nm]])
+      }
+      if (!is.null(empty_values) && !is.null(empty_values[[nm]]) && length(empty_values[[nm]]) > 0L) {
+        col_entry$empty_values <- I(as.list(as.character(empty_values[[nm]])))
+      }
+      col_entry$storage <- list(
+        col_rev    = 1L,
+        data_rev   = 1L,
+        block_rows = I(list(as.integer(n_rows)))
+      )
+    } else {
+      col_entry$view <- list(
+        source_token = tok,
+        cast         = if (isTRUE(encoded)) conv$measure else "native"
+      )
+    }
+    columns_meta[[i]] <- col_entry
+  }
+
+  blob_path <- file.path(cols_dir, "g_0.arrow")
+  if (length(blob_arrays) > 0L) {
+    sch <- do.call(arrow::schema, blob_fields)
+    tbl <- do.call(arrow::arrow_table, c(blob_arrays, list(schema = sch)))
+    arrow::write_feather(tbl, blob_path, compression = "lz4")
+  } else {
+    arrow::write_feather(arrow::arrow_table(), blob_path, compression = "lz4")
+  }
+
+  manifest <- list(
+    format_version = .TABLE_FORMAT_VERSION,
+    kind           = kind,
+    dataset_id     = dataset_id,
+    dataset_uid    = ds_uid,
+    revision       = 0L,
+    rows           = as.integer(n_rows),
+    row_rev        = 0L,
+    columns        = I(columns_meta)
+  )
+
+  if (is_view) {
+    row_path <- file.path(dest_dir, "rows", "r_0.arrow")
+    br_arr <- arrow::Array$create(seq.int(0L, length.out = n_rows), type = arrow::int32())
+    br_tbl <- arrow::arrow_table(
+      "__base_row" = br_arr,
+      schema = arrow::schema(arrow::field("__base_row", arrow::int32()))
+    )
+    arrow::write_feather(br_tbl, row_path, compression = "lz4")
+    rmh <- jasp_blake3_chunks(list(
+      charToRaw("jasp-testrow-v3"), as.raw(0L),
+      charToRaw(ds_uid), as.raw(0L),
+      charToRaw(as.character(n_rows))
+    ))
+    manifest$view <- list(
+      view_id       = paste0("v-", dataset_id),
+      row_mask_hash = rmh,
+      base_row      = list(
+        blob         = "rows/r_0.arrow",
+        blob_col     = "__base_row",
+        base_rows    = as.integer(n_rows),
+        base_row_rev = 0L
+      ),
+      spec          = structure(list(), names = character(0))
+    )
+  } else {
+    manifest$storage <- list(
+      next_rev = 1L,
+      filters  = I(list())
     )
   }
 
-  blob_df <- as.data.frame(blob_cols, stringsAsFactors = FALSE, check.names = FALSE)
-  arrow::write_feather(blob_df, blob_path, compression = "lz4")
-  row_df <- data.frame("__base_row" = seq.int(0L, length.out = nrow(df)), check.names = FALSE)
-  arrow::write_feather(row_df, row_path, compression = "lz4")
-
-  manifest_path <- file.path(dest_dir, paste0(dataset_id, "_av2.json"))
-  manifest <- list(
-    format_version  = "av2",
-    view_id         = paste0("v-", dataset_id),
-    base_revision   = 0L,
-    dataset_id      = dataset_id,
-    rows            = nrow(df),
-    base_rows       = nrow(df),
-    base_row_rev    = 0L,
-    base_row_column = "__base_row",
-    base_row_path   = row_path,
-    token_map       = token_map,
-    columns         = I(columns_meta)
-  )
+  manifest_path <- file.path(dest_dir, paste0(dataset_id, ".json"))
   writeLines(jasp_to_json(manifest), manifest_path, useBytes = TRUE)
-  list(dataset = jasp_dataset(manifest_path, dataset_id = dataset_id),
-       display_to_token = display_to_token)
+  ds <- jasp_dataset(manifest_path, dataset_id = dataset_id)
+  attr(ds, "manifest_path") <- normalizePath(manifest_path, winslash = "/", mustWork = FALSE)
+  attr(ds, "display_to_token") <- display_to_token
+  ds
+}
+
+#' Build a realistic `jasp-table-v3` (`kind = "view"`) clumped-blob manifest with D11
+#' `jasp_enc_hex_*` tokens and pure `.arrow` blobs for tests.
+#' Returns `list(dataset = jasp_dataset, display_to_token = named_chr, manifest_path = chr)`.
+#' @export
+jasp_make_encoded_dataset <- function(df, dest_dir, dataset_id = "test-ds",
+                                      kind = c("view", "dataset")) {
+  kind <- match.arg(kind)
+  ds <- jasp_test_dataset(
+    df,
+    dest_dir = dest_dir,
+    dataset_id = dataset_id,
+    kind = kind,
+    encoded = TRUE,
+    coerce_chr_to_factor = TRUE
+  )
+  list(
+    dataset          = ds,
+    display_to_token = attr(ds, "display_to_token"),
+    manifest_path    = attr(ds, "manifest_path")
+  )
 }
 
 .encode_opt_refs <- function(obj, d2t) {
@@ -220,7 +499,7 @@ expect_table_close <- function(table_node, expected_rows, rel = 1e-6, abs_tol = 
 }
 
 #' Run a `jasp_analysis` function in tests with zero boilerplate (supports 0 / 1 / N inputs,
-#' `encoded = TRUE` D11 `av2` manifests, streaming capture, CAS, limits, and staged outputs).
+#' `encoded = TRUE` D11 `jasp-table-v3` manifests, streaming capture, CAS, limits, and staged outputs).
 #' @export
 jasp_test_run <- function(analysis_fn, data = NULL, options = list(),
                           cache = NULL, cas_threshold_ms = 15.0,
@@ -252,11 +531,18 @@ jasp_test_run <- function(analysis_fn, data = NULL, options = list(),
       if (inherits(slot_val, "jasp_dataset")) {
         slotted[[sn]] <- slot_val
       } else if (isTRUE(encoded)) {
-        enc <- jasp_make_encoded_dataset(as.data.frame(slot_val), file.path(work_dir, paste0(sid, "_av2")), dataset_id = sid)
+        enc <- jasp_make_encoded_dataset(as.data.frame(slot_val), file.path(work_dir, paste0(sid, "_v3")), dataset_id = sid)
         slotted[[sn]] <- enc$dataset
         combined_d2t[names(enc$display_to_token)] <- enc$display_to_token
       } else {
-        slotted[[sn]] <- jasp_dataset_from_df(as.data.frame(slot_val), file.path(work_dir, paste0(sid, ".arrow")), dataset_id = sid)
+        slotted[[sn]] <- jasp_test_dataset(
+          as.data.frame(slot_val),
+          file.path(work_dir, paste0(sid, "_ds")),
+          dataset_id = sid,
+          kind = "dataset",
+          encoded = FALSE,
+          coerce_chr_to_factor = FALSE
+        )
       }
     }
     if (isTRUE(encoded) && length(combined_d2t) > 0L) {
@@ -267,11 +553,18 @@ jasp_test_run <- function(analysis_fn, data = NULL, options = list(),
     if (inherits(data, "jasp_dataset")) {
       run_data <- data
     } else if (isTRUE(encoded)) {
-      enc <- jasp_make_encoded_dataset(as.data.frame(data), file.path(work_dir, paste0(dataset_id, "_av2")), dataset_id = dataset_id)
+      enc <- jasp_make_encoded_dataset(as.data.frame(data), file.path(work_dir, paste0(dataset_id, "_v3")), dataset_id = dataset_id)
       run_data <- enc$dataset
       eff_options <- .encode_opt_refs(options, enc$display_to_token)
     } else {
-      run_data <- jasp_dataset_from_df(as.data.frame(data), file.path(work_dir, paste0(dataset_id, ".arrow")), dataset_id = dataset_id)
+      run_data <- jasp_test_dataset(
+        as.data.frame(data),
+        file.path(work_dir, paste0(dataset_id, "_ds")),
+        dataset_id = dataset_id,
+        kind = "dataset",
+        encoded = FALSE,
+        coerce_chr_to_factor = FALSE
+      )
     }
   }
 
@@ -302,14 +595,34 @@ jasp_test_run <- function(analysis_fn, data = NULL, options = list(),
 
   col_tables <- list()
   ds_tables <- list()
+  col_descriptors <- list()
+  ds_descriptors <- list()
+  col_levels_resolved <- list()
+  ds_levels_resolved <- list()
+  eff_out_dir <- out$output_dir %||% results_dir
   if (!is.null(out$data_outputs)) {
-    for (sp in unclass(out$data_outputs$columns)) {
-      p <- file.path(out$output_dir %||% results_dir, sp$staging_path)
+    parsed_outputs <- jsonlite::fromJSON(jasp_to_json(out$data_outputs), simplifyVector = FALSE)
+    for (sp in (parsed_outputs$columns %||% list())) {
+      p <- file.path(eff_out_dir, sp$staging_path)
       if (file.exists(p)) col_tables[[sp$output_key]] <- as.data.frame(arrow::read_feather(p, as_data_frame = FALSE))
+      if (is.list(sp$column)) {
+        col_descriptors[[sp$output_key]] <- sp$column
+        lvls <- .resolve_column_levels(sp$column, eff_out_dir, allow_absolute = FALSE)
+        if (!is.null(lvls)) col_levels_resolved[[sp$output_key]] <- lvls
+      }
     }
-    for (sp in unclass(out$data_outputs$datasets)) {
-      p <- file.path(out$output_dir %||% results_dir, sp$staging_path)
+    for (sp in (parsed_outputs$datasets %||% list())) {
+      p <- file.path(eff_out_dir, sp$staging_path)
       if (file.exists(p)) ds_tables[[sp$output_key]] <- as.data.frame(arrow::read_feather(p, as_data_frame = FALSE))
+      if (is.list(sp$columns)) {
+        ds_descriptors[[sp$output_key]] <- sp$columns
+        per_col_lvls <- list()
+        for (cd in sp$columns) {
+          lvls <- .resolve_column_levels(cd, eff_out_dir, allow_absolute = FALSE)
+          if (!is.null(lvls) && !is.null(cd$name)) per_col_lvls[[cd$name]] <- lvls
+        }
+        ds_levels_resolved[[sp$output_key]] <- per_col_lvls
+      }
     }
   }
 
@@ -317,15 +630,19 @@ jasp_test_run <- function(analysis_fn, data = NULL, options = list(),
   by_id <- stats::setNames(all_nodes, vapply(all_nodes, function(n) n$id, character(1L)))
 
   res <- list(
-    document              = out$document,
-    used_keys             = out$used_keys,
-    stats                 = out$stats,
-    partials              = partials,
-    progress_events       = progress_events,
-    data_outputs          = out$data_outputs,
-    output_column_frames  = col_tables,
-    output_dataset_frames = ds_tables,
-    node_ids              = names(by_id),
+    document                   = out$document,
+    used_keys                  = out$used_keys,
+    stats                      = out$stats,
+    partials                   = partials,
+    progress_events            = progress_events,
+    data_outputs               = out$data_outputs,
+    output_column_frames          = col_tables,
+    output_dataset_frames         = ds_tables,
+    output_column_descriptor_map  = col_descriptors,
+    output_dataset_descriptor_map = ds_descriptors,
+    output_column_levels          = col_levels_resolved,
+    output_dataset_levels         = ds_levels_resolved,
+    node_ids                   = names(by_id),
     node = function(id) {
       if (!(id %in% names(by_id))) stop(sprintf("Node '%s' not found", id), call. = FALSE)
       by_id[[id]]
@@ -349,6 +666,16 @@ jasp_test_run <- function(analysis_fn, data = NULL, options = list(),
       df <- ds_tables[[key]]
       if (is.null(df)) stop(sprintf("Output dataset '%s' not found", key), call. = FALSE)
       df
+    },
+    output_column_descriptor = function(key) {
+      d <- col_descriptors[[key]]
+      if (is.null(d)) stop(sprintf("Output column descriptor '%s' not found", key), call. = FALSE)
+      d
+    },
+    output_dataset_descriptors = function(key) {
+      d <- ds_descriptors[[key]]
+      if (is.null(d)) stop(sprintf("Output dataset descriptors '%s' not found", key), call. = FALSE)
+      d
     }
   )
   class(res) <- "jasp_test_run_result"

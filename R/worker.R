@@ -511,7 +511,7 @@ run_worker <- function(control_url = NULL,
     r_version       = as.character(getRversion()),
     sdk_version     = sdk_ver,
     interactive     = interactive(),
-    view_formats    = I(list("av2")),
+    view_formats    = I(list("jasp-table-v3")),
     result_schemas  = I(list("neo-v2"))
   )
   ide <- .detect_r_ide()

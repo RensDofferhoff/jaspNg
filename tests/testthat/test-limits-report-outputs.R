@@ -98,14 +98,14 @@ test_that("jasp_to_json enforces RFC 8259 hygiene and report externalizes large 
   expect_true("_row_id" %in% names(tbl))
 })
 
-test_that("report$output_column and report$output_dataset write spec-compliant Arrow files with metadata and hashes", {
+test_that("report$output_column and report$output_dataset write pure Arrow IPC + structured ColumnDescriptor JSON", {
   td <- tempfile("jasp_out_")
   dir.create(td)
   on.exit(unlink(td, recursive = TRUE), add = TRUE)
 
   rep <- jasp_report(output_dir = td)
 
-  # Dense factor column -> Arrow string with jasp:type="nominal" & jasp:levels metadata
+  # Dense factor column -> pure Arrow string + ColumnDescriptor in data_outputs (zero jasp:* headers!)
   fac <- factor(c("ctrl", "trt", "ctrl"), levels = c("ctrl", "trt"))
   rep$output_column(
     key = "group_out",
@@ -134,34 +134,60 @@ test_that("report$output_column and report$output_dataset write spec-compliant A
   )
 
   doc <- rep$to_document()
-  outs <- rep$data_outputs()
+  outs <- jsonlite::fromJSON(jasp_to_json(rep$data_outputs()), simplifyVector = FALSE)
   expect_equal(length(outs$columns), 2L)
   expect_equal(length(outs$datasets), 1L)
 
-  # Check column 1 (dense factor)
+  # Check column 1 (dense factor): ZERO jasp:* headers in .arrow, structured ColumnDescriptor in JSON!
   c1 <- outs$columns[[1L]]
   expect_equal(c1$output_key, "group_out")
   expect_equal(c1$display_name, "GroupOut")
   expect_equal(c1$target_dataset_id, "ds-1")
   expect_equal(nchar(c1$content_hash), 64L)
+  expect_equal(c1$column$display_name, "GroupOut")
+  expect_equal(c1$column$measure, "nominal")
+  expect_equal(c1$column$data_type, "dictionary")
+  expect_equal(unlist(c1$column$levels), c("ctrl", "trt"))
+  expect_null(c1$column$levels_blob)
+  expect_null(c1$column$format)
+  expect_equal(c1$column$description, "Predicted group")
+
   p1 <- file.path(td, c1$staging_path)
   expect_true(file.exists(p1))
   tbl1 <- arrow::read_feather(p1, as_data_frame = FALSE)
-  expect_equal(tbl1$schema$GetFieldByName("value")$metadata[["jasp:type"]], "nominal")
-  expect_equal(jsonlite::fromJSON(tbl1$schema$GetFieldByName("value")$metadata[["jasp:levels"]]), c("ctrl", "trt"))
+  expect_length(tbl1$schema$metadata, 0L)
+  expect_length(tbl1$schema$GetFieldByName("value")$metadata, 0L)
 
   # Check column 2 (sparse with __row_id)
   c2 <- outs$columns[[2L]]
   expect_equal(c2$row_id_column, "__row_id")
+  expect_equal(c2$column$measure, "scale")
+  expect_equal(c2$column$data_type, "float64")
   p2 <- file.path(td, c2$staging_path)
-  tbl2 <- arrow::read_feather(p2)
+  tbl2_arrow <- arrow::read_feather(p2, as_data_frame = FALSE)
+  expect_length(tbl2_arrow$schema$metadata, 0L)
+  expect_length(tbl2_arrow$schema$GetFieldByName("value")$metadata, 0L)
+  tbl2 <- as.data.frame(tbl2_arrow)
   expect_equal(names(tbl2), c("__row_id", "value"))
   expect_equal(tbl2[["__row_id"]], c(2L, 5L))
 
-  # Check output_dataset + preview card emitted
+  # Check output_dataset + structured columns descriptors + pure Arrow IPC + preview card emitted
   d1 <- outs$datasets[[1L]]
   expect_equal(d1$output_key, "joined_ds")
   expect_equal(d1$title, "Joined Table")
-  expect_true(file.exists(file.path(td, d1$staging_path)))
+  expect_equal(length(d1$columns), 2L)
+  expect_equal(d1$columns[[1L]]$name, "id")
+  expect_equal(d1$columns[[1L]]$measure, "scale")
+  expect_equal(d1$columns[[1L]]$data_type, "int64")
+  expect_equal(d1$columns[[2L]]$name, "score")
+  expect_equal(d1$columns[[2L]]$measure, "scale")
+  expect_equal(d1$columns[[2L]]$data_type, "float64")
+  p_ds <- file.path(td, d1$staging_path)
+  expect_true(file.exists(p_ds))
+  tbl_ds <- arrow::read_feather(p_ds, as_data_frame = FALSE)
+  expect_length(tbl_ds$schema$metadata, 0L)
+  for (i in seq_len(tbl_ds$num_columns)) {
+    expect_length(tbl_ds$schema$field(i - 1L)$metadata, 0L)
+  }
   expect_valid_document(doc)
 })
