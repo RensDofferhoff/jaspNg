@@ -309,6 +309,44 @@ execute_plot_render_item <- function(work, modules) {
   })
 }
 
+.decode_option_errors <- function(opt_errs, decode_fn) {
+  if (is.null(opt_errs) || length(opt_errs) == 0L) return(NULL)
+  out <- list()
+  for (item in opt_errs) {
+    if (!is.list(item) || is.null(item$option)) next
+    opt_s <- as.character(item$option)[1L]
+    if (is.na(opt_s) || !nzchar(trimws(opt_s))) next
+    entry <- list(
+      option  = opt_s,
+      message = decode_fn(item$message, fallback = "Invalid option value.")
+    )
+    if (!is.null(item$variable) && length(item$variable) > 0L) {
+      var_raw <- as.character(item$variable)[1L]
+      if (!is.na(var_raw) && nzchar(var_raw)) {
+        entry$variable <- decode_fn(var_raw, fallback = var_raw)
+      }
+    }
+    if (!is.null(item$code) && length(item$code) > 0L) {
+      code_s <- as.character(item$code)[1L]
+      if (!is.na(code_s) && nzchar(code_s)) entry$code <- code_s
+    }
+    out[[length(out) + 1L]] <- entry
+  }
+  if (length(out) == 0L) NULL else out
+}
+
+.build_analysis_result_payload <- function(out) {
+  res_payload <- list(results = out$results)
+  if (identical(out$status, "complete") && !is.null(out$data_outputs)) {
+    res_payload$data_outputs <- out$data_outputs
+  }
+  if (identical(out$status, "validationError") &&
+      !is.null(out$option_errors) && length(out$option_errors) > 0L) {
+    res_payload$option_errors <- I(unname(out$option_errors))
+  }
+  res_payload
+}
+
 #' Execute a single orchestrator `work` envelope in-process (callable from tests or `run_worker()`).
 #' @export
 execute_work_item <- function(work, modules, poll_cancel = NULL,
@@ -330,7 +368,8 @@ execute_work_item <- function(work, modules, poll_cancel = NULL,
                                        sprintf("R NG module '%s' is not loaded in this worker.", mod_name)),
       module_version = req_ver,
       stats          = NULL,
-      data_outputs   = NULL
+      data_outputs   = NULL,
+      option_errors  = NULL
     ))
   }
 
@@ -342,7 +381,8 @@ execute_work_item <- function(work, modules, poll_cancel = NULL,
                                        sprintf("Analysis '%s' not found in module '%s'.", analysis_name, mod_name)),
       module_version = mod$version,
       stats          = NULL,
-      data_outputs   = NULL
+      data_outputs   = NULL,
+      option_errors  = NULL
     ))
   }
 
@@ -409,7 +449,8 @@ execute_work_item <- function(work, modules, poll_cancel = NULL,
         results        = out$document,
         module_version = mod$version,
         stats          = out$stats,
-        data_outputs   = out$data_outputs
+        data_outputs   = out$data_outputs,
+        option_errors  = NULL
       )
     },
     jasp_cancelled = function(cnd) {
@@ -418,17 +459,20 @@ execute_work_item <- function(work, modules, poll_cancel = NULL,
         results        = list(title = "aborted", errorMessage = "The analysis was aborted."),
         module_version = mod$version,
         stats          = NULL,
-        data_outputs   = NULL
+        data_outputs   = NULL,
+        option_errors  = NULL
       )
     },
     jasp_validation_error = function(e) {
+      opt_errs <- .decode_option_errors(e$option_errors, decode_err)
       list(
         status         = "validationError",
         results        = .error_document(if (nzchar(analysis_name)) analysis_name else "Validation Error",
                                          decode_err(conditionMessage(e)), severity = "warning"),
         module_version = mod$version,
         stats          = NULL,
-        data_outputs   = NULL
+        data_outputs   = NULL,
+        option_errors  = opt_errs
       )
     },
     error = function(e) {
@@ -440,7 +484,8 @@ execute_work_item <- function(work, modules, poll_cancel = NULL,
                                          decode_err(conditionMessage(e)), severity = "error"),
         module_version = mod$version,
         stats          = NULL,
-        data_outputs   = NULL
+        data_outputs   = NULL,
+        option_errors  = NULL
       )
     }
   )
@@ -805,16 +850,14 @@ run_worker <- function(control_url = NULL,
         out$status <- "aborted"
         out$results <- list(title = "aborted", errorMessage = "The analysis was aborted.")
         out$data_outputs <- NULL
+        out$option_errors <- NULL
       }
 
       if (!identical(out$status, "aborted")) {
         .write_results_json_atomic(work$output_dir, out$results)
       }
 
-      res_payload <- list(results = out$results)
-      if (identical(out$status, "complete") && !is.null(out$data_outputs)) {
-        res_payload$data_outputs <- out$data_outputs
-      }
+      res_payload <- .build_analysis_result_payload(out)
       terminal <- list(
         v              = 1L,
         id             = next_id("rng-res"),

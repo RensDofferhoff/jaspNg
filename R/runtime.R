@@ -650,6 +650,211 @@ jasp_analysis <- function(name,
   unique(out[nzchar(out)])
 }
 
+.resolve_col_display_name <- function(target_ds, col) {
+  disp <- target_ds$display_name(col)
+  if (is.character(disp) && length(disp) == 1L && !is.na(disp) && startsWith(disp, .TOKEN_PREFIX)) {
+    decoded <- decode_jasp_token(disp)
+    if (!is.null(decoded) && nzchar(decoded)) return(decoded)
+  }
+  disp
+}
+
+.validate_column_constraints <- function(opt_schema, opts_obj, primary_dataset, slot_datasets) {
+  if (!inherits(opt_schema, "jasp_options_schema") || length(opt_schema$fields) == 0L) {
+    return(invisible(NULL))
+  }
+
+  checks <- list()
+  needed_by_ds <- new.env(parent = emptyenv())
+  ds_by_key <- new.env(parent = emptyenv())
+
+  for (nm in names(opt_schema$fields)) {
+    field <- opt_schema$fields[[nm]]
+    cc <- field$col_constraints
+    if (is.null(cc)) next
+
+    slot <- cc$dataset_slot
+    target_ds <- if (!is.null(slot) && !is.null(slot_datasets[[slot]])) {
+      slot_datasets[[slot]]
+    } else {
+      primary_dataset
+    }
+    if (is.null(target_ds)) next
+
+    raw_cols <- .subset2(opts_obj, nm)
+    if (is.null(raw_cols) || length(raw_cols) == 0L) next
+    cols <- as.character(unlist(raw_cols, use.names = FALSE))
+    cols <- cols[!is.na(cols) & nzchar(cols)]
+    cols <- unique(cols[cols %in% target_ds$columns])
+    if (length(cols) == 0L) next
+
+    opt_name <- if (is.character(field$alias) && length(field$alias) >= 1L &&
+                    !is.na(field$alias[1L]) && nzchar(field$alias[1L])) {
+      field$alias[1L]
+    } else {
+      .to_camel_case(nm)
+    }
+
+    ds_key <- jasp_sexp_addr(target_ds)
+    ds_by_key[[ds_key]] <- target_ds
+    phys_cols <- vapply(cols, target_ds$fingerprints$resolve_physical, character(1L), USE.NAMES = FALSE)
+    prev_phys <- needed_by_ds[[ds_key]] %||% character(0)
+    needed_by_ds[[ds_key]] <- unique(c(prev_phys, phys_cols))
+
+    checks[[length(checks) + 1L]] <- list(
+      opt_name  = opt_name,
+      cc        = cc,
+      ds_key    = ds_key,
+      target_ds = target_ds,
+      cols      = cols,
+      phys_cols = phys_cols
+    )
+  }
+
+  if (length(checks) == 0L) return(invisible(NULL))
+
+  dfs_by_ds <- new.env(parent = emptyenv())
+  for (ds_key in ls(needed_by_ds, all.names = TRUE)) {
+    ds_obj <- ds_by_key[[ds_key]]
+    phys_req <- needed_by_ds[[ds_key]]
+    dfs_by_ds[[ds_key]] <- ds_obj$select(phys_req)$to_data_frame()
+  }
+
+  errs <- list()
+  add_err <- function(opt_name, msg, display, code) {
+    errs[[length(errs) + 1L]] <<- jasp_option_error(
+      option   = opt_name,
+      message  = msg,
+      variable = display,
+      code     = code
+    )
+  }
+
+  for (chk in checks) {
+    cc <- chk$cc
+    df <- dfs_by_ds[[chk$ds_key]]
+    target_ds <- chk$target_ds
+    opt_name <- chk$opt_name
+
+    for (i in seq_along(chk$cols)) {
+      col <- chk$cols[i]
+      phys <- chk$phys_cols[i]
+      vec <- df[[phys]]
+      display <- .resolve_col_display_name(target_ds, col)
+
+      if (!is.null(cc$min_levels) || !is.null(cc$max_levels)) {
+        actual <- if (is.factor(vec)) {
+          length(jasp_factor_levels(vec, observed_only = TRUE))
+        } else if (is.numeric(vec)) {
+          length(unique(vec[is.finite(vec)]))
+        } else {
+          length(unique(vec[!is.na(vec)]))
+        }
+        if (!is.null(cc$min_levels) && actual < cc$min_levels) {
+          add_err(
+            opt_name,
+            sprintf("Minimum number of levels is %d. Variable %s has only %d %s.",
+                    cc$min_levels, display, actual, if (actual == 1L) "level" else "levels"),
+            display,
+            "min_levels"
+          )
+        }
+        if (!is.null(cc$max_levels) && actual > cc$max_levels) {
+          add_err(
+            opt_name,
+            sprintf("Maximum number of levels is %d. Variable %s has %d levels.",
+                    cc$max_levels, display, actual),
+            display,
+            "max_levels"
+          )
+        }
+      }
+
+      if (!is.null(cc$min_numeric_levels) || !is.null(cc$max_numeric_levels)) {
+        num <- if (is.numeric(vec)) {
+          vec
+        } else {
+          suppressWarnings(as.numeric(as.character(vec)))
+        }
+        actual_num <- length(unique(num[is.finite(num)]))
+        if (!is.null(cc$min_numeric_levels) && actual_num < cc$min_numeric_levels) {
+          add_err(
+            opt_name,
+            sprintf("Minimum number of numeric values is %d. Variable %s has only %d different numeric values.",
+                    cc$min_numeric_levels, display, actual_num),
+            display,
+            "min_numeric_levels"
+          )
+        }
+        if (!is.null(cc$max_numeric_levels) && actual_num > cc$max_numeric_levels) {
+          add_err(
+            opt_name,
+            sprintf("Maximum number of numeric values is %d. Variable %s has %d different numeric values.",
+                    cc$max_numeric_levels, display, actual_num),
+            display,
+            "max_numeric_levels"
+          )
+        }
+      }
+
+      if (!is.null(cc$min_non_missing)) {
+        n_valid <- if (is.numeric(vec)) {
+          sum(is.finite(vec))
+        } else {
+          sum(!is.na(vec))
+        }
+        if (n_valid < cc$min_non_missing) {
+          add_err(
+            opt_name,
+            sprintf("Minimum number of non-missing observations is %d. Variable %s has only %d non-missing %s.",
+                    cc$min_non_missing, display, n_valid,
+                    if (n_valid == 1L) "observation" else "observations"),
+            display,
+            "min_non_missing"
+          )
+        }
+      }
+
+      if (isTRUE(cc$non_negative) || isTRUE(cc$positive)) {
+        num_sign <- if (is.numeric(vec)) {
+          vec
+        } else if (is.factor(vec) || is.character(vec)) {
+          suppressWarnings(as.numeric(as.character(vec)))
+        } else {
+          numeric(0)
+        }
+        fin_sign <- num_sign[is.finite(num_sign)]
+        if (length(fin_sign) > 0L) {
+          min_val <- min(fin_sign)
+          if (isTRUE(cc$non_negative) && min_val < 0) {
+            add_err(
+              opt_name,
+              sprintf("Variable %s must contain only non-negative values (minimum value is %g).",
+                      display, min_val),
+              display,
+              "non_negative"
+            )
+          }
+          if (isTRUE(cc$positive) && min_val <= 0) {
+            add_err(
+              opt_name,
+              sprintf("Variable %s must contain only strictly positive values (minimum value is %g).",
+                      display, min_val),
+              display,
+              "positive"
+            )
+          }
+        }
+      }
+    }
+  }
+
+  if (length(errs) > 0L) {
+    jasp_validation_error(option_errors = errs)
+  }
+  invisible(NULL)
+}
+
 #' Execute a `jasp_analysis()` function inside a managed `RunContext`.
 #' @export
 jasp_run_analysis <- function(analysis_fn,
@@ -696,6 +901,9 @@ jasp_run_analysis <- function(analysis_fn,
   all_datasets <- unname(slot_datasets)
   resolved_options <- .resolve_view_casts_in_options(options, all_datasets)
   opts_obj <- validate_jasp_options(opt_schema, resolved_options)
+  if (inherits(opt_schema, "jasp_options_schema") && length(all_datasets) > 0L) {
+    .validate_column_constraints(opt_schema, opts_obj, primary_dataset, slot_datasets)
+  }
   merged_tmap <- .merge_token_maps(all_datasets)
   merged_regex <- .compile_token_regex(merged_tmap)
 

@@ -13,31 +13,162 @@
   )
 }
 
-#' Raise a structured validation error mapped to terminal `status = "validationError"`.
+#' Construct a structured option validation error entry for wire `option_errors`.
 #' @export
-jasp_validation_error <- function(message) {
+jasp_option_error <- function(option, message, variable = NULL, code = NULL) {
+  opt <- if (is.null(option) || length(option) == 0L) "" else as.character(option)[1L]
+  if (is.na(opt) || !nzchar(trimws(opt))) {
+    stop("jasp_option_error() requires a non-empty string `option`.", call. = FALSE)
+  }
   msg <- if (is.null(message) || length(message) == 0L) "" else paste(as.character(message), collapse = " ")
   if (is.na(msg) || !nzchar(trimws(msg))) msg <- "Invalid option value."
+  err <- list(
+    option  = opt,
+    message = msg
+  )
+  if (!is.null(variable) && length(variable) > 0L) {
+    var_s <- as.character(variable)[1L]
+    if (!is.na(var_s) && nzchar(var_s)) err$variable <- var_s
+  }
+  if (!is.null(code) && length(code) > 0L) {
+    code_s <- as.character(code)[1L]
+    if (!is.na(code_s) && nzchar(code_s)) err$code <- code_s
+  }
+  err
+}
+
+#' Raise a structured validation error mapped to terminal `status = "validationError"`.
+#' @export
+jasp_validation_error <- function(message = NULL,
+                                  option = NULL,
+                                  variable = NULL,
+                                  code = NULL,
+                                  option_errors = NULL) {
+  opt_errs <- list()
+  if (!is.null(option_errors)) {
+    if (is.list(option_errors) && !is.null(names(option_errors)) &&
+        all(c("option", "message") %in% names(option_errors))) {
+      raw_errs <- list(option_errors)
+    } else if (is.list(option_errors)) {
+      raw_errs <- option_errors
+    } else {
+      stop("option_errors must be a list of jasp_option_error() objects.", call. = FALSE)
+    }
+    for (item in raw_errs) {
+      if (is.list(item) && !is.null(item$option)) {
+        opt_errs[[length(opt_errs) + 1L]] <- jasp_option_error(
+          option   = item$option,
+          message  = item$message,
+          variable = item$variable,
+          code     = item$code
+        )
+      }
+    }
+  }
+
+  has_msg <- !is.null(message) && length(message) > 0L
+  msg <- if (has_msg) paste(as.character(message), collapse = " ") else ""
+  if (is.na(msg)) msg <- ""
+
+  if (!is.null(option) && length(option) > 0L) {
+    opt_s <- as.character(option)[1L]
+    if (!is.na(opt_s) && nzchar(trimws(opt_s))) {
+      opt_msg <- if (nzchar(trimws(msg))) msg else "Invalid option value."
+      opt_errs[[length(opt_errs) + 1L]] <- jasp_option_error(
+        option   = opt_s,
+        message  = opt_msg,
+        variable = variable,
+        code     = code
+      )
+    }
+  }
+
+  if (!nzchar(trimws(msg))) {
+    if (length(opt_errs) > 0L) {
+      msgs <- vapply(opt_errs, function(e) e$message, character(1L))
+      msg <- paste(msgs, collapse = "\n")
+    } else {
+      msg <- "Invalid option value."
+    }
+  }
+
+  cnd_fields <- list(message = msg)
+  if (length(opt_errs) > 0L) {
+    cnd_fields$option_errors <- opt_errs
+  }
   stop(structure(
-    list(message = msg),
+    cnd_fields,
     class = c("jasp_validation_error", "error", "condition")
   ))
 }
 
+.norm_opt_constraint_int <- function(val, arg_name) {
+  if (is.null(val)) return(NULL)
+  v <- suppressWarnings(as.numeric(val))
+  if (length(v) != 1L || is.na(v) || !is.finite(v) || v != trunc(v) || v < 0) {
+    stop(sprintf("%s must be a non-negative integer or NULL", arg_name), call. = FALSE)
+  }
+  as.integer(v)
+}
+
+.make_col_constraints <- function(min_levels = NULL,
+                                  max_levels = NULL,
+                                  min_numeric_levels = NULL,
+                                  max_numeric_levels = NULL,
+                                  min_non_missing = NULL,
+                                  non_negative = FALSE,
+                                  positive = FALSE,
+                                  dataset_slot = NULL) {
+  min_lv <- .norm_opt_constraint_int(min_levels, "min_levels")
+  max_lv <- .norm_opt_constraint_int(max_levels, "max_levels")
+  if (!is.null(min_lv) && !is.null(max_lv) && min_lv > max_lv) {
+    stop("min_levels cannot exceed max_levels", call. = FALSE)
+  }
+  min_nl <- .norm_opt_constraint_int(min_numeric_levels, "min_numeric_levels")
+  max_nl <- .norm_opt_constraint_int(max_numeric_levels, "max_numeric_levels")
+  if (!is.null(min_nl) && !is.null(max_nl) && min_nl > max_nl) {
+    stop("min_numeric_levels cannot exceed max_numeric_levels", call. = FALSE)
+  }
+  min_nm <- .norm_opt_constraint_int(min_non_missing, "min_non_missing")
+  non_neg <- isTRUE(non_negative)
+  pos <- isTRUE(positive)
+  slot <- if (!is.null(dataset_slot) && length(dataset_slot) > 0L) {
+    s <- as.character(dataset_slot)[1L]
+    if (!is.na(s) && nzchar(s)) s else NULL
+  } else {
+    NULL
+  }
+  has_any <- !is.null(min_lv) || !is.null(max_lv) ||
+    !is.null(min_nl) || !is.null(max_nl) ||
+    !is.null(min_nm) || non_neg || pos
+  if (!has_any) return(NULL)
+  list(
+    min_levels         = min_lv,
+    max_levels         = max_lv,
+    min_numeric_levels = min_nl,
+    max_numeric_levels = max_nl,
+    min_non_missing    = min_nm,
+    non_negative       = non_neg,
+    positive           = pos,
+    dataset_slot       = slot
+  )
+}
+
 .make_opt_field <- function(kind, default = NULL, required = FALSE, alias = NULL,
                             min = NULL, max = NULL, choices = NULL, item_schema = NULL,
-                            allow_inf = FALSE) {
+                            allow_inf = FALSE, col_constraints = NULL) {
   structure(
     list(
-      kind        = kind,
-      default     = default,
-      required    = isTRUE(required),
-      alias       = alias,
-      min         = min,
-      max         = max,
-      choices     = choices,
-      item_schema = item_schema,
-      allow_inf   = isTRUE(allow_inf)
+      kind            = kind,
+      default         = default,
+      required        = isTRUE(required),
+      alias           = alias,
+      min             = min,
+      max             = max,
+      choices         = choices,
+      item_schema     = item_schema,
+      allow_inf       = isTRUE(allow_inf),
+      col_constraints = col_constraints
     ),
     class = "jasp_opt_field"
   )
@@ -83,13 +214,43 @@ opt_enum <- function(choices, default = choices[1L], required = FALSE, alias = N
 }
 
 #' @export
-opt_var <- function(default = NULL, required = FALSE, alias = NULL) {
-  .make_opt_field("var", default = default, required = required, alias = alias)
+opt_var <- function(default = NULL, required = FALSE, alias = NULL,
+                    min_levels = NULL, max_levels = NULL,
+                    min_numeric_levels = NULL, max_numeric_levels = NULL,
+                    min_non_missing = NULL, non_negative = FALSE,
+                    positive = FALSE, dataset_slot = NULL) {
+  cc <- .make_col_constraints(
+    min_levels         = min_levels,
+    max_levels         = max_levels,
+    min_numeric_levels = min_numeric_levels,
+    max_numeric_levels = max_numeric_levels,
+    min_non_missing    = min_non_missing,
+    non_negative       = non_negative,
+    positive           = positive,
+    dataset_slot       = dataset_slot
+  )
+  .make_opt_field("var", default = default, required = required, alias = alias,
+                  col_constraints = cc)
 }
 
 #' @export
-opt_vars <- function(default = character(0), required = FALSE, alias = NULL) {
-  .make_opt_field("vars", default = as.character(default), required = required, alias = alias)
+opt_vars <- function(default = character(0), required = FALSE, alias = NULL,
+                     min_levels = NULL, max_levels = NULL,
+                     min_numeric_levels = NULL, max_numeric_levels = NULL,
+                     min_non_missing = NULL, non_negative = FALSE,
+                     positive = FALSE, dataset_slot = NULL) {
+  cc <- .make_col_constraints(
+    min_levels         = min_levels,
+    max_levels         = max_levels,
+    min_numeric_levels = min_numeric_levels,
+    max_numeric_levels = max_numeric_levels,
+    min_non_missing    = min_non_missing,
+    non_negative       = non_negative,
+    positive           = positive,
+    dataset_slot       = dataset_slot
+  )
+  .make_opt_field("vars", default = as.character(default), required = required, alias = alias,
+                  col_constraints = cc)
 }
 
 #' @export
