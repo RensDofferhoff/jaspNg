@@ -48,6 +48,7 @@
   if (identical(data_type, "categorical")) {
     return(if (isTRUE(ordered_dict)) "ordinal" else "nominal")
   }
+  if (identical(data_type, "time")) return("ordinal")
   if (data_type %in% c("boolean", "text")) return("nominal")
   "scale"
 }
