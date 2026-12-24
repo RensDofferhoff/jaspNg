@@ -68,6 +68,8 @@ export(jasp_decode)
 # Results & declarative outputs
 export(jasp_report)
 export(jasp_col)
+export(jasp_column)
+export(jasp_format_spec_from_meta)
 export(jasp_footnote)
 export(jasp_to_json)
 

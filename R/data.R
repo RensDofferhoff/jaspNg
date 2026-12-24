@@ -7,6 +7,246 @@
 .TOKEN_SUFFIX <- "_end"
 .VIEW_FORMAT_VERSION <- "av2"
 .DATASET_FORMAT_VERSION <- "ds2"
+.VALID_MEASURES <- c("scale", "ordinal", "nominal")
+.VALID_SEMANTICS <- c("currency", "percent", "fixed", "scientific", "unit")
+
+.DS2_ARROW_TYPE_TO_WIRE <- c(
+  float64     = "float64",
+  double      = "float64",
+  float       = "float64",
+  float32     = "float64",
+  int64       = "int64",
+  int32       = "int64",
+  int16       = "int64",
+  int8        = "int64",
+  uint64      = "int64",
+  uint32      = "int64",
+  integer     = "int64",
+  decimal128  = "decimal",
+  decimal256  = "decimal",
+  decimal     = "decimal",
+  date32      = "date",
+  date64      = "date",
+  date        = "date",
+  timestamp   = "datetime",
+  datetime    = "datetime",
+  time64      = "time",
+  time32      = "time",
+  time        = "time",
+  duration    = "duration",
+  boolean     = "boolean",
+  bool        = "boolean",
+  dictionary  = "categorical",
+  categorical = "categorical",
+  utf8        = "text",
+  large_utf8  = "text",
+  string      = "text",
+  text        = "text"
+)
+
+.default_measure_for_data_type <- function(data_type, ordered_dict = FALSE) {
+  if (identical(data_type, "categorical")) {
+    return(if (isTRUE(ordered_dict)) "ordinal" else "nominal")
+  }
+  if (data_type %in% c("boolean", "text")) return("nominal")
+  "scale"
+}
+
+.norm_measure <- function(x) {
+  if (is.character(x) && length(x) == 1L && !is.na(x)) {
+    v <- tolower(trimws(x))
+    if (v %in% .VALID_MEASURES) return(v)
+  }
+  NULL
+}
+
+.norm_semantic <- function(x) {
+  if (is.character(x) && length(x) == 1L && !is.na(x)) {
+    v <- tolower(trimws(x))
+    if (v %in% .VALID_SEMANTICS) return(v)
+  }
+  NULL
+}
+
+.norm_nonempty_str <- function(x) {
+  if (is.character(x) && length(x) == 1L && !is.na(x)) {
+    v <- trimws(x)
+    if (nzchar(v)) return(v)
+  }
+  NULL
+}
+
+.norm_nonneg_int <- function(x) {
+  if (is.null(x) || is.logical(x) || length(x) != 1L || is.na(x)) return(NULL)
+  v <- suppressWarnings(as.integer(x))
+  if (!is.na(v) && v >= 0L) v else NULL
+}
+
+.norm_int <- function(x) {
+  if (is.null(x) || is.logical(x) || length(x) != 1L || is.na(x)) return(NULL)
+  v <- suppressWarnings(as.integer(x))
+  if (!is.na(v)) v else NULL
+}
+
+.classify_arrow_type_r <- function(arrow_type) {
+  t_str <- arrow_type$ToString()
+  if (t_str %in% c("double", "float", "halffloat")) {
+    return(list(data_type = "float64", decimal_scale = NULL, arrow_tz = NULL, ordered_dict = FALSE))
+  }
+  if (grepl("^u?int(8|16|32|64)$", t_str)) {
+    return(list(data_type = "int64", decimal_scale = NULL, arrow_tz = NULL, ordered_dict = FALSE))
+  }
+  if (grepl("^decimal(128|256)?\\(", t_str)) {
+    sc <- tryCatch(as.integer(arrow_type$scale()), error = function(e) NULL)
+    if (is.null(sc) || is.na(sc)) {
+      m <- regexec(",\\s*(-?[0-9]+)\\)$", t_str)
+      reg <- regmatches(t_str, m)[[1L]]
+      sc <- if (length(reg) >= 2L) suppressWarnings(as.integer(reg[2L])) else NULL
+    }
+    return(list(data_type = "decimal", decimal_scale = sc, arrow_tz = NULL, ordered_dict = FALSE))
+  }
+  if (grepl("^date(32|64)", t_str)) {
+    return(list(data_type = "date", decimal_scale = NULL, arrow_tz = NULL, ordered_dict = FALSE))
+  }
+  if (grepl("^timestamp\\[", t_str)) {
+    tz <- tryCatch(.norm_nonempty_str(arrow_type$timezone()), error = function(e) NULL)
+    return(list(data_type = "datetime", decimal_scale = NULL, arrow_tz = tz, ordered_dict = FALSE))
+  }
+  if (grepl("^time(32|64)", t_str)) {
+    return(list(data_type = "time", decimal_scale = NULL, arrow_tz = NULL, ordered_dict = FALSE))
+  }
+  if (grepl("^duration\\[", t_str)) {
+    return(list(data_type = "duration", decimal_scale = NULL, arrow_tz = NULL, ordered_dict = FALSE))
+  }
+  if (identical(t_str, "bool")) {
+    return(list(data_type = "boolean", decimal_scale = NULL, arrow_tz = NULL, ordered_dict = FALSE))
+  }
+  if (startsWith(t_str, "dictionary")) {
+    ord <- isTRUE(tryCatch(arrow_type$ordered, error = function(e) FALSE))
+    return(list(data_type = "categorical", decimal_scale = NULL, arrow_tz = NULL, ordered_dict = ord))
+  }
+  list(data_type = "text", decimal_scale = NULL, arrow_tz = NULL, ordered_dict = FALSE)
+}
+
+.column_meta_from_arrow_field <- function(field,
+                                          name_override = NULL,
+                                          display_name_override = NULL,
+                                          measure_override = NULL,
+                                          entry_overrides = NULL) {
+  meta <- as.list(field$metadata %||% list())
+  ov <- if (is.list(entry_overrides)) entry_overrides else list()
+  # `av2` manifests carry authoritative `jasp:*` metadata in `entry$metadata`,
+  # essential for zero-copy hardlinked `ds2` base blobs (`bg_*.arrow`) whose
+  # raw Arrow fields omit `jasp:*` metadata so metadata flips stay manifest-only.
+  if (is.list(ov$metadata) && length(ov$metadata) > 0L) {
+    for (mk in names(ov$metadata)) {
+      mv <- ov$metadata[[mk]]
+      if (is.character(mk) && nzchar(mk) && is.character(mv) && length(mv) == 1L) {
+        meta[[mk]] <- mv
+      }
+    }
+  }
+
+  name <- name_override %||% field$name
+  display_name <- display_name_override %||% .norm_nonempty_str(meta[["jasp:display_name"]]) %||% name
+
+  cls <- .classify_arrow_type_r(field$type)
+  decimal_scale <- cls$decimal_scale %||% .norm_int(ov$decimal_scale)
+
+  measure <- .norm_measure(meta[["jasp:measure"]]) %||%
+    .norm_measure(meta[["jasp:type"]]) %||%
+    .norm_measure(measure_override) %||%
+    .default_measure_for_data_type(cls$data_type, ordered_dict = cls$ordered_dict)
+
+  semantic <- .norm_semantic(meta[["jasp:semantic"]]) %||% .norm_semantic(ov$semantic)
+  raw_cc <- .norm_nonempty_str(meta[["jasp:currency_code"]]) %||% .norm_nonempty_str(ov$currency_code)
+  currency_code <- if (!is.null(raw_cc)) toupper(raw_cc) else NULL
+
+  timezone <- .norm_nonempty_str(meta[["jasp:timezone"]]) %||%
+    .norm_nonempty_str(ov$timezone) %||%
+    cls$arrow_tz
+
+  decimals <- .norm_nonneg_int(meta[["jasp:decimals"]]) %||% .norm_nonneg_int(ov$decimals)
+  raw_du <- .norm_nonempty_str(meta[["jasp:duration_unit"]]) %||% .norm_nonempty_str(ov$duration_unit)
+  duration_unit <- if (!is.null(raw_du)) tolower(raw_du) else NULL
+
+  unit_label <- .norm_nonempty_str(meta[["jasp:unit"]]) %||%
+    .norm_nonempty_str(meta[["jasp:unit_label"]]) %||%
+    .norm_nonempty_str(ov$unit_label) %||%
+    .norm_nonempty_str(ov$unit)
+
+  date_format <- .norm_nonempty_str(meta[["jasp:date_format"]]) %||% .norm_nonempty_str(ov$date_format)
+
+  list(
+    name          = name,
+    display_name  = display_name,
+    measure       = measure,
+    data_type     = cls$data_type,
+    semantic      = semantic,
+    currency_code = currency_code,
+    timezone      = timezone,
+    decimals      = decimals,
+    decimal_scale = decimal_scale,
+    duration_unit = duration_unit,
+    unit_label    = unit_label,
+    date_format   = date_format
+  )
+}
+
+.column_meta_from_ds2_entry <- function(entry) {
+  extra <- if (is.list(entry$metadata)) entry$metadata else list()
+  phys <- as.character(entry$name)
+  disp <- .norm_nonempty_str(entry$display_name) %||%
+    .norm_nonempty_str(extra[["jasp:display_name"]]) %||%
+    phys
+
+  raw_atype <- tolower(trimws(as.character(entry$arrow_type %||% entry$data_type %||% "")))
+  data_type <- if (nzchar(raw_atype) && raw_atype %in% names(.DS2_ARROW_TYPE_TO_WIRE)) {
+    unname(.DS2_ARROW_TYPE_TO_WIRE[[raw_atype]])
+  } else {
+    "float64"
+  }
+  ordered_dict <- isTRUE(entry$blob_dict_ordered)
+
+  measure <- .norm_measure(entry$level) %||%
+    .norm_measure(entry$measure) %||%
+    .norm_measure(entry$type) %||%
+    .norm_measure(extra[["jasp:measure"]]) %||%
+    .norm_measure(extra[["jasp:type"]]) %||%
+    .default_measure_for_data_type(data_type, ordered_dict = ordered_dict)
+
+  semantic <- .norm_semantic(entry$semantic) %||% .norm_semantic(extra[["jasp:semantic"]])
+  raw_cc <- .norm_nonempty_str(entry$currency_code) %||% .norm_nonempty_str(extra[["jasp:currency_code"]])
+  currency_code <- if (!is.null(raw_cc)) toupper(raw_cc) else NULL
+
+  timezone <- .norm_nonempty_str(entry$timezone) %||% .norm_nonempty_str(extra[["jasp:timezone"]])
+  decimals <- .norm_nonneg_int(entry$decimals) %||% .norm_nonneg_int(extra[["jasp:decimals"]])
+  decimal_scale <- .norm_int(entry$decimal_scale)
+
+  raw_du <- .norm_nonempty_str(entry$duration_unit) %||% .norm_nonempty_str(extra[["jasp:duration_unit"]])
+  duration_unit <- if (!is.null(raw_du)) tolower(raw_du) else NULL
+
+  unit_label <- .norm_nonempty_str(entry$unit_label) %||%
+    .norm_nonempty_str(entry$unit) %||%
+    .norm_nonempty_str(extra[["jasp:unit"]])
+
+  date_format <- .norm_nonempty_str(entry$date_format) %||% .norm_nonempty_str(extra[["jasp:date_format"]])
+
+  list(
+    name          = phys,
+    display_name  = disp,
+    measure       = measure,
+    data_type     = data_type,
+    semantic      = semantic,
+    currency_code = currency_code,
+    timezone      = timezone,
+    decimals      = decimals,
+    decimal_scale = decimal_scale,
+    duration_unit = duration_unit,
+    unit_label    = unit_label,
+    date_format   = date_format
+  )
+}
 
 .RESULT_STRUCTURAL_KEYS <- c(
   "id", "key", "col", "field", "dataRef", "rowsRef", "asset", "recipeKey",
@@ -104,7 +344,8 @@ jasp_factor_levels <- function(x, observed_only = TRUE) {
   }
   clean <- x[!is.na(x)]
   if (length(clean) == 0L) return(character(0))
-  if (is.numeric(clean) || is.integer(clean) || is.logical(clean)) {
+  if (is.numeric(clean) || is.integer(clean) || is.logical(clean) ||
+      inherits(clean, c("Date", "POSIXct", "POSIXlt", "difftime", "hms"))) {
     return(as.character(sort(unique(clean))))
   }
   sort(unique(as.character(clean)))
@@ -291,6 +532,7 @@ jasp_safe_lookup <- function(map, key, default = key) {
   column_blob_cols <- list()
   ordered_fields <- character(length(raw_cols))
   phys_hashes <- list()
+  column_metas <- list()
 
   for (i in seq_along(raw_cols)) {
     entry <- raw_cols[[i]]
@@ -305,6 +547,7 @@ jasp_safe_lookup <- function(map, key, default = key) {
     column_blob_cols[[phys]] <- blob_col
     ordered_fields[i] <- phys
     alias[[phys]] <- phys
+    column_metas[[phys]] <- .column_meta_from_ds2_entry(entry)
 
     disp_raw <- entry$display_name
     if (is.character(disp_raw) && length(disp_raw) == 1L && nzchar(disp_raw)) {
@@ -359,7 +602,8 @@ jasp_safe_lookup <- function(map, key, default = key) {
     base_row_path = NULL,
     num_rows = num_rows,
     base_rows = num_rows,
-    base_row_rev = base_row_rev
+    base_row_rev = base_row_rev,
+    column_metas = column_metas
   )
 }
 
@@ -391,6 +635,7 @@ jasp_safe_lookup <- function(map, key, default = key) {
   column_paths <- list()
   column_blob_cols <- list()
   ordered_fields <- character(length(raw_cols))
+  av2_entries <- list()
 
   for (i in seq_along(raw_cols)) {
     entry <- raw_cols[[i]]
@@ -404,6 +649,7 @@ jasp_safe_lookup <- function(map, key, default = key) {
     column_blob_cols[[phys]] <- blob_col
     ordered_fields[i] <- phys
     alias[[phys]] <- phys
+    av2_entries[[phys]] <- entry
 
     raw_cast <- entry[["as"]]
     cast_as <- if (is.character(raw_cast) && length(raw_cast) == 1L && raw_cast %in% .VALID_VIEW_CASTS) {
@@ -523,7 +769,8 @@ jasp_safe_lookup <- function(map, key, default = key) {
     num_rows = num_rows,
     base_rows = base_rows,
     base_row_rev = base_row_rev,
-    cast_aliases = cast_aliases
+    cast_aliases = cast_aliases,
+    av2_col_entries = av2_entries
   )
 }
 
@@ -551,6 +798,7 @@ jasp_safe_lookup <- function(map, key, default = key) {
   alias <- list()
   display_aliases <- list()
   token_to_display <- list()
+  column_metas <- list()
   base_row_col <- if ("__base_row" %in% fnames) "__base_row" else NULL
   ordered_fields <- setdiff(fnames, base_row_col)
 
@@ -558,12 +806,14 @@ jasp_safe_lookup <- function(map, key, default = key) {
     phys <- fnames[i]
     if (!is.null(base_row_col) && identical(phys, base_row_col)) next
     alias[[phys]] <- phys
-    fmeta <- sch$field(i - 1L)$metadata
+    fld <- sch$field(i - 1L)
+    fmeta <- fld$metadata
     disp <- fmeta[["jasp:display_name"]]
     if (is.character(disp) && length(disp) == 1L && nzchar(disp)) {
       if (is.null(display_aliases[[disp]])) display_aliases[[disp]] <- phys
       if (!identical(phys, disp)) token_to_display[[phys]] <- disp
     }
+    column_metas[[phys]] <- .column_meta_from_arrow_field(fld)
   }
   for (disp in names(display_aliases)) {
     if (is.null(alias[[disp]])) alias[[disp]] <- display_aliases[[disp]]
@@ -652,7 +902,8 @@ jasp_safe_lookup <- function(map, key, default = key) {
     base_row_path = NULL,
     num_rows = num_rows,
     base_rows = num_rows,
-    base_row_rev = base_row_rev
+    base_row_rev = base_row_rev,
+    column_metas = column_metas
   )
 }
 
@@ -661,7 +912,9 @@ jasp_safe_lookup <- function(map, key, default = key) {
                               base_row_column, column_paths, column_blob_cols,
                               ordered_fields, base_row_path,
                               num_rows, base_rows, base_row_rev,
-                              cast_aliases = list()) {
+                              cast_aliases = list(),
+                              column_metas = list(),
+                              av2_col_entries = list()) {
   fp <- new.env(parent = emptyenv())
   fp$dataset_id <- dataset_id
   fp$row_structure_hash <- row_structure_hash
@@ -678,11 +931,43 @@ jasp_safe_lookup <- function(map, key, default = key) {
   fp$num_rows <- num_rows
   fp$base_rows <- base_rows
   fp$base_row_rev <- base_row_rev
+  fp$column_metas <- column_metas
+  fp$.av2_col_entries <- av2_col_entries
   fp$.token_regex <- NULL
   fp$.token_regex_ready <- FALSE
 
   fp$resolve_physical <- function(col) {
     fp$column_aliases[[col]] %||% col
+  }
+  fp$column_meta <- function(col) {
+    phys <- fp$resolve_physical(as.character(col)[1L])
+    cached <- fp$column_metas[[phys]]
+    if (!is.null(cached)) return(cached)
+    bpath <- fp$column_paths[[phys]]
+    bcol <- fp$column_blob_cols[[phys]]
+    if (!is.null(bpath) && nzchar(bpath) && !is.null(bcol) && nzchar(bcol)) {
+      rf <- arrow::ReadableFile$create(bpath)
+      on.exit(try(rf$close(), silent = TRUE), add = TRUE)
+      sch <- arrow::RecordBatchFileReader$create(rf)$schema
+      fld <- tryCatch(sch$GetFieldByName(bcol), error = function(e) NULL)
+      if (is.null(fld)) {
+        stop(sprintf("Blob '%s' missing column '%s'", bpath, bcol), call. = FALSE)
+      }
+      entry <- fp$.av2_col_entries[[phys]]
+      disp <- fp$display_name(phys)
+      raw_as <- if (is.list(entry)) entry[["as"]] else NULL
+      meta <- .column_meta_from_arrow_field(
+        fld,
+        name_override = phys,
+        display_name_override = if (!identical(disp, phys)) disp else NULL,
+        measure_override = if (is.character(raw_as) && length(raw_as) == 1L) raw_as else NULL,
+        entry_overrides = entry
+      )
+      fp$column_metas[[phys]] <- meta
+      return(meta)
+    }
+    stop(sprintf("Column '%s' not found in dataset '%s'", as.character(col)[1L], fp$dataset_id),
+         call. = FALSE)
   }
   fp$resolve_cast <- function(col, cast) {
     if (!is.character(col) || length(col) != 1L || !nzchar(col)) return(col)
@@ -826,6 +1111,28 @@ jasp_safe_lookup <- function(map, key, default = key) {
   do.call(arrow::arrow_table, cols)
 }
 
+.normalize_df_temporal_columns <- function(df, fp) {
+  for (nm in names(df)) {
+    if (identical(nm, "__row_id")) next
+    vec <- df[[nm]]
+    if (inherits(vec, "POSIXct")) {
+      meta <- tryCatch(fp$column_meta(nm), error = function(e) NULL)
+      tz_meta <- if (!is.null(meta)) meta$timezone else NULL
+      if (!is.null(tz_meta) && nzchar(tz_meta)) {
+        attr(vec, "tzone") <- tz_meta
+        df[[nm]] <- vec
+      } else {
+        cur_tz <- attr(vec, "tzone")
+        if (is.null(cur_tz) || length(cur_tz) == 0L || !nzchar(cur_tz[1L])) {
+          attr(vec, "tzone") <- "UTC"
+          df[[nm]] <- vec
+        }
+      }
+    }
+  }
+  df
+}
+
 #' Construct an enforced column-projected lazy `jasp_dataset_view`.
 #' @export
 jasp_dataset_view <- function(path, fingerprints, columns) {
@@ -853,6 +1160,19 @@ jasp_dataset_view <- function(path, fingerprints, columns) {
 
   v$display_name <- function(column) v$.fingerprints$display_name(column)
   v$decode_text  <- function(text) v$.fingerprints$decode_text(text)
+  v$column_meta  <- function(column) {
+    col_str <- as.character(column)[1L]
+    phys <- v$.fingerprints$resolve_physical(col_str)
+    allowed_phys <- vapply(v$columns, v$.fingerprints$resolve_physical, character(1L), USE.NAMES = FALSE)
+    if (!(col_str %in% v$columns) && !(phys %in% allowed_phys)) {
+      stop(structure(
+        list(message = sprintf("Cannot inspect column_meta('%s') outside projected DatasetView [%s]",
+                               col_str, paste(v$columns, collapse = ", "))),
+        class = c("jasp_projection_error", "error", "condition")
+      ))
+    }
+    v$.fingerprints$column_meta(col_str)
+  }
 
   v$select <- function(cols) {
     req2 <- as.character(cols)
@@ -877,7 +1197,7 @@ jasp_dataset_view <- function(path, fingerprints, columns) {
     if (tbl$num_columns == 0L) {
       return(structure(list(), class = "data.frame", row.names = c(NA_integer_, as.integer(v$num_rows))))
     }
-    as.data.frame(tbl)
+    .normalize_df_temporal_columns(as.data.frame(tbl), v$.fingerprints)
   }
 
   v$to_tibble <- function(include_row_id = FALSE) {
@@ -928,6 +1248,7 @@ jasp_dataset <- function(path, fingerprints = NULL, dataset_id = "ds-1", filter_
   makeActiveBinding("base_rows", function() fp$base_rows %||% ds$num_rows, ds)
 
   ds$display_name <- function(column) fp$display_name(column)
+  ds$column_meta  <- function(column) fp$column_meta(column)
   ds$resolve_cast <- function(column, cast) fp$resolve_cast(column, cast)
   ds$decode_text  <- function(text) fp$decode_text(text)
   ds$decode_result_tree <- function(obj) fp$decode_result_tree(obj)
@@ -950,7 +1271,7 @@ jasp_dataset <- function(path, fingerprints = NULL, dataset_id = "ds-1", filter_
     if (tbl$num_columns == 0L) {
       return(structure(list(), class = "data.frame", row.names = c(NA_integer_, as.integer(ds$num_rows))))
     }
-    df <- as.data.frame(tbl)
+    df <- .normalize_df_temporal_columns(as.data.frame(tbl), fp)
     if (isTRUE(display_names) && length(fp$token_to_display) > 0L) {
       used <- character(0)
       new_names <- names(df)

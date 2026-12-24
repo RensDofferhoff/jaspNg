@@ -18,10 +18,26 @@ ARROW_SIDECAR_MIN_ROWS <- 3000L
   if (!nzchar(clean)) fallback else substr(clean, 1L, max_len)
 }
 
-# Normalize IEEE special floats (NaN/Inf/-Inf -> sentinel strings) and scalar NA -> NULL.
+# Normalize IEEE special floats (NaN/Inf/-Inf -> sentinel strings), temporal values, and scalar NA -> NULL.
 .normalize_cell <- function(val) {
   if (is.null(val)) return(NULL)
   if (is.factor(val)) val <- as.character(val)
+  if (inherits(val, "POSIXct") && length(val) == 1L) {
+    if (is.na(val)) return(NULL)
+    return(format(val, "%Y-%m-%dT%H:%M:%OSZ", tz = "UTC"))
+  }
+  if (inherits(val, "Date") && length(val) == 1L) {
+    if (is.na(val)) return(NULL)
+    return(format(val, "%Y-%m-%d"))
+  }
+  if (inherits(val, "hms") && length(val) == 1L) {
+    if (is.na(val)) return(NULL)
+    return(as.character(val))
+  }
+  if (inherits(val, "difftime") && length(val) == 1L) {
+    if (is.na(val)) return(NULL)
+    return(as.numeric(val, units = "secs") * 1e6)
+  }
   if (is.numeric(val) && length(val) == 1L) {
     if (is.nan(val)) return("NaN")
     if (is.na(val)) return(NULL)
@@ -253,7 +269,7 @@ jasp_to_json <- function(obj) {
     } else if (t_str == "null") {
       arr <- arrow::Array$create(rep(NA_real_, length(arr)), type = arrow::float64())
       inferred_measure <- "scale"
-    } else if (grepl("^(double|float|int|uint|decimal)", t_str)) {
+    } else if (grepl("^(double|float|int|uint|decimal|date|timestamp|time|duration)", t_str)) {
       inferred_measure <- "scale"
     } else {
       inferred_measure <- "nominal"
@@ -261,6 +277,31 @@ jasp_to_json <- function(obj) {
     return(list(array = arr, levels = inferred_levels, measure = inferred_measure))
   }
 
+  if (inherits(values, "POSIXlt")) values <- as.POSIXct(values)
+  if (inherits(values, "Date")) {
+    arr <- arrow::Array$create(values, type = arrow::date32())
+    return(list(array = arr, levels = NULL, measure = "scale"))
+  }
+  if (inherits(values, "POSIXct")) {
+    tz <- attr(values, "tzone")
+    tz <- if (is.character(tz) && length(tz) >= 1L && !is.na(tz[1L]) && nzchar(tz[1L])) tz[1L] else ""
+    dt <- if (nzchar(tz)) arrow::timestamp("us", timezone = tz) else arrow::timestamp("us")
+    arr <- arrow::Array$create(values, type = dt)
+    return(list(array = arr, levels = NULL, measure = "scale"))
+  }
+  if (inherits(values, "hms")) {
+    arr <- arrow::Array$create(values, type = arrow::time64("us"))
+    return(list(array = arr, levels = NULL, measure = "scale"))
+  }
+  if (inherits(values, "difftime")) {
+    secs <- as.difftime(as.numeric(values, units = "secs"), units = "secs")
+    arr <- arrow::Array$create(secs, type = arrow::duration("us"))
+    return(list(array = arr, levels = NULL, measure = "scale"))
+  }
+  if (inherits(values, "integer64")) {
+    arr <- arrow::Array$create(values, type = arrow::int64())
+    return(list(array = arr, levels = NULL, measure = "scale"))
+  }
   if (is.factor(values)) {
     inferred_levels <- levels(values)
     inferred_measure <- if (is.ordered(values)) "ordinal" else "nominal"
@@ -328,19 +369,137 @@ jasp_to_json <- function(obj) {
   raw_bytes
 }
 
-# ── Table column & footnote constructors ──────────────────────────────────────
+# ── Table column, formatSpec & footnote constructors ──────────────────────────
+
+.VALID_FORMAT_KINDS <- c(
+  "general", "currency", "percent", "fixed", "scientific",
+  "unit", "date", "datetime", "time", "duration", "boolean"
+)
+
+.VALID_DURATION_UNITS <- c("auto", "ms", "s", "min", "h", "d")
+
+.ISO_4217_SYMBOLS <- c(
+  AED = "\u062f.\u0625", AFN = "\u060b", ALL = "L", AMD = "\u058f",
+  ARS = "$", AUD = "A$", AZN = "\u20bc", BAM = "KM", BDT = "\u09f3",
+  BGN = "\u043b\u0432", BHD = ".\u062f.\u0628", BOB = "Bs.", BRL = "R$",
+  CAD = "CA$", CHF = "CHF", CLP = "$", CNY = "\u00a5", COP = "$",
+  CRC = "\u20a1", CZK = "K\u010d", DKK = "kr", DOP = "RD$",
+  DZD = "\u062f.\u062c", EGP = "E\u00a3", ETB = "Br", EUR = "\u20ac",
+  GBP = "\u00a3", GEL = "\u20be", GHS = "\u20b5", GTQ = "Q",
+  HKD = "HK$", HUF = "Ft", IDR = "Rp", ILS = "\u20aa", INR = "\u20b9",
+  IQD = "\u0639.\u062f", IRR = "\ufdfc", ISK = "kr", JMD = "J$",
+  JOD = "JD", JPY = "\u00a5", KES = "KSh", KRW = "\u20a9",
+  KWD = "\u062f.\u0643", KZT = "\u20b8", LBP = "L\u00a3", LKR = "Rs",
+  MAD = "\u062f.\u0645.", MDL = "L", MKD = "\u0434\u0435\u043d", MMK = "K",
+  MNT = "\u20ae", MXN = "MX$", MYR = "RM", NGN = "\u20a6", NOK = "kr",
+  NPR = "\u0930\u0942", NZD = "NZ$", OMR = "\u0631.\u0639.", PAB = "B/.",
+  PEN = "S/", PHP = "\u20b1", PKR = "\u20a8", PLN = "z\u0142",
+  PYG = "\u20b2", QAR = "\u0631.\u0642", RON = "lei", RSD = "\u0434\u0438\u043d.",
+  RUB = "\u20bd", SAR = "\ufdfc", SEK = "kr", SGD = "S$", THB = "\u0e3f",
+  TND = "\u062f.\u062a", TRY = "\u20ba", TWD = "NT$", TZS = "TSh",
+  UAH = "\u20b4", UGX = "USh", USD = "$", UYU = "$U", UZS = "so'm",
+  VND = "\u20ab", XAF = "FCFA", XOF = "CFA", ZAR = "R"
+)
+
+.normalize_format_spec <- function(format_spec) {
+  if (is.null(format_spec)) return(NULL)
+  if (!is.list(format_spec)) {
+    stop("format_spec must be a named list or NULL", call. = FALSE)
+  }
+  kind <- format_spec$kind
+  if (!is.character(kind) || length(kind) != 1L || !(kind %in% .VALID_FORMAT_KINDS)) {
+    stop(sprintf("Invalid format_spec$kind '%s'; expected one of: %s",
+                 as.character(kind %||% ""), paste(.VALID_FORMAT_KINDS, collapse = ", ")),
+         call. = FALSE)
+  }
+  out <- list(kind = kind)
+  cc <- format_spec$currencyCode %||% format_spec$currency_code
+  if (!is.null(cc) && nzchar(as.character(cc)[1L])) out$currencyCode <- toupper(trimws(as.character(cc)[1L]))
+  cs <- format_spec$currencySymbol %||% format_spec$currency_symbol
+  if (!is.null(cs) && nzchar(as.character(cs)[1L])) out$currencySymbol <- as.character(cs)[1L]
+  tz <- format_spec$timezone
+  if (!is.null(tz) && nzchar(as.character(tz)[1L])) out$timezone <- trimws(as.character(tz)[1L])
+  dec <- format_spec$decimals
+  if (!is.null(dec) && !is.na(dec)) out$decimals <- as.integer(dec)[1L]
+  du <- format_spec$durationUnit %||% format_spec$duration_unit
+  if (!is.null(du) && nzchar(as.character(du)[1L])) {
+    du_str <- tolower(trimws(as.character(du)[1L]))
+    if (du_str %in% .VALID_DURATION_UNITS) out$durationUnit <- du_str
+  }
+  ul <- format_spec$unitLabel %||% format_spec$unit_label
+  if (!is.null(ul) && nzchar(as.character(ul)[1L])) out$unitLabel <- trimws(as.character(ul)[1L])
+  df <- format_spec$dateFormat %||% format_spec$date_format
+  if (!is.null(df) && nzchar(as.character(df)[1L])) out$dateFormat <- trimws(as.character(df)[1L])
+  out
+}
+
+#' Derive a `neo-v2` `ColumnFormatSpec` list from a `data$column_meta(col)` list
+#' (or `NULL` for plain unformatted columns).
+#' @export
+jasp_format_spec_from_meta <- function(meta) {
+  if (is.null(meta) || !is.list(meta)) return(NULL)
+  sem <- meta$semantic
+  dec <- meta$decimals
+
+  if (identical(sem, "currency")) {
+    cc <- if (!is.null(meta$currency_code) && nzchar(meta$currency_code)) toupper(trimws(meta$currency_code)) else NULL
+    sym <- if (!is.null(cc) && cc %in% names(.ISO_4217_SYMBOLS)) unname(.ISO_4217_SYMBOLS[[cc]]) else NULL
+    return(.normalize_format_spec(list(
+      kind = "currency", currencyCode = cc, currencySymbol = sym, decimals = dec
+    )))
+  }
+  if (identical(sem, "percent")) {
+    return(.normalize_format_spec(list(kind = "percent", decimals = dec)))
+  }
+  if (identical(sem, "fixed")) {
+    return(.normalize_format_spec(list(kind = "fixed", decimals = dec)))
+  }
+  if (identical(sem, "scientific")) {
+    return(.normalize_format_spec(list(kind = "scientific", decimals = dec)))
+  }
+  if (identical(sem, "unit")) {
+    return(.normalize_format_spec(list(kind = "unit", unitLabel = meta$unit_label, decimals = dec)))
+  }
+
+  dt <- meta$data_type
+  if (identical(dt, "date")) {
+    return(.normalize_format_spec(list(kind = "date", dateFormat = meta$date_format)))
+  }
+  if (identical(dt, "datetime")) {
+    return(.normalize_format_spec(list(kind = "datetime", timezone = meta$timezone, dateFormat = meta$date_format)))
+  }
+  if (identical(dt, "time")) {
+    return(.normalize_format_spec(list(kind = "time", dateFormat = meta$date_format)))
+  }
+  if (identical(dt, "duration")) {
+    return(.normalize_format_spec(list(kind = "duration", durationUnit = meta$duration_unit, decimals = dec)))
+  }
+  if (identical(dt, "boolean")) {
+    return(.normalize_format_spec(list(kind = "boolean")))
+  }
+  if (!is.null(dec) && !is.na(dec)) {
+    return(.normalize_format_spec(list(kind = "fixed", decimals = dec)))
+  }
+  NULL
+}
 
 #' Declare a `TableColumn` for `report$table()`.
 #' @export
 jasp_col <- function(key, label, type = c("number", "string", "int", "pvalue", "percent", "boolean"),
-                     overtitle = NULL, combine_above = FALSE, symbol = NULL) {
+                     overtitle = NULL, combine_above = FALSE, symbol = NULL,
+                     format_spec = NULL) {
   type <- match.arg(type)
   col <- list(key = as.character(key)[1L], label = as.character(label)[1L], type = type)
   if (!is.null(overtitle)) col$overtitle <- as.character(overtitle)[1L]
   if (isTRUE(combine_above)) col$combineAbove <- TRUE
   if (!is.null(symbol)) col$symbol <- as.character(symbol)[1L]
+  if (!is.null(format_spec)) col$formatSpec <- .normalize_format_spec(format_spec)
   col
 }
+
+#' Alias for `jasp_col()` declaring a `TableColumn` for `report$table()`.
+#' @export
+jasp_column <- jasp_col
 
 #' Declare a `Footnote` for `report$table()`.
 #' @export
