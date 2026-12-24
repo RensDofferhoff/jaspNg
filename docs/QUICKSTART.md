@@ -213,6 +213,38 @@ MyAnalysis <- jaspNg::jasp_analysis("MyAnalysis", options = MyOptions) %jasp% fu
 - **Multi-tab UIs (e.g. Plot Builder):** Declare `plot_tabs = opt_list(item_schema = jasp_options(...))` and loop over `opts$plot_tabs` *outside* a per-tab `jasp_step(data$select(tab_cols), tab)`. Editing Tab 2 never recomputes Tab 1, and Salsa Mode B tracks only the fields read inside *that* tab — automatically ignoring unread UI-only fields like auto-numbered `"Plot 1"`/`"Plot 2"` tab titles.
 - **Avoid monolithic steps:** Passing the whole `opts` object into a single `jasp_step()` that loops internally tracks `opts$selectedVariables` / `opts$plot_tabs` at the top-level list field, invalidating the whole step on any reorder or edit. Always loop outside the step and pass each element in.
 
+### Emitting Invisible Machine-Readable Data (`export =` & `report$data()`)
+
+To expose structured summaries to NEO R Syntax (`jasp`), Autostat Report scripts, and AI/MCP clients without rendering extra UI clutter, attach `export = list(...)` to any node or emit standalone invisible `DataNode`s via `report$data()`:
+
+```r
+# 1. Attach plot/table summary metadata directly to the node that computed it:
+report$plot(
+  "raincloud",
+  paste(dep_label, "by", grp_label),
+  spec,
+  export = list(
+    variable = dep_label,   # always use data$display_name(), never raw D11 tokens
+    group    = grp_label,
+    meanDiff = fit$diff,
+    pValue   = fit$p
+  )
+)
+
+# 2. Emit analysis-wide state (not tied to any single plot/table) as a DataNode:
+report$data(
+  "assumptions",
+  data = list(normality_violated = FALSE, recommended_test = "welch")
+)
+
+# 3. For large tables, matrices, or MCMC draws, pass `df =` to auto-write
+#    an Arrow IPC sidecar (`dataRef`) instead of bloating `results.json`:
+report$data("posterior_draws", data = list(n_draws = nrow(draws_df)), df = draws_df)
+```
+
+- `@jasp/results-ui` and HTML/APA exports ignore both `export` and `DataNode`, while `results.json` and `.jasp` v7 preserve them verbatim.
+- Keep inline JSON compact (`<= ~100 KB`); IEEE-754 special values (`NaN`, `±Inf`, `NA`) are sanitized automatically, and `jaspNg::expect_no_leaked_tokens(doc, check_ids = TRUE)` checks `node$export` and `DataNode$data` for leaked D11 tokens.
+
 ---
 
 ## 4. How Plotting Works (`jaspGraphsNg` + `@jasp/results-ui`)
