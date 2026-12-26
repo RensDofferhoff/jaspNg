@@ -160,3 +160,83 @@ test_that("jasp-table-v3 dual-cast view options resolve {value, types} to pre-ca
   expect_identical(out$document$nodes[[1L]]$title, "Summary for facFive")
   expect_identical(out$document$nodes[[1L]]$rows[[1L]]$var, "facFive")
 })
+
+test_that("jasp-table-v3 unstructured measure & _unstructured view casts resolve and decode cleanly", {
+  tmp <- tempfile("jasp-ng-unstr-cast-")
+  dir.create(file.path(tmp, "cols"), recursive = TRUE)
+  dir.create(file.path(tmp, "rows"), recursive = TRUE)
+  on.exit(unlink(tmp, recursive = TRUE), add = TRUE)
+
+  notes_tok <- "jasp_enc_hex_4e6f746573_end"
+  arrow::write_feather(arrow::arrow_table(c0 = c("a", "b", NA_character_)), file.path(tmp, "cols", "notes.arrow"), compression = "lz4")
+  arrow::write_feather(
+    arrow::arrow_table(
+      c0 = arrow::Array$create(
+        factor(c("a", "b", NA_character_), levels = c("a", "b")),
+        type = arrow::dictionary(arrow::int32(), arrow::utf8(), ordered = FALSE)
+      )
+    ),
+    file.path(tmp, "cols", "notes_nom.arrow"),
+    compression = "lz4"
+  )
+  arrow::write_feather(
+    arrow::arrow_table(`__base_row` = arrow::Array$create(0:2, type = arrow::int32())),
+    file.path(tmp, "rows", "rows.arrow"),
+    compression = "lz4"
+  )
+
+  v3_view <- list(
+    format_version = "jasp-table-v3",
+    kind = "view",
+    dataset_id = "ds-u",
+    dataset_uid = "uid-u",
+    revision = 0L,
+    rows = 3L,
+    row_rev = 0L,
+    columns = list(
+      list(
+        name = paste0(notes_tok, "_unstructured"),
+        display_name = "Notes",
+        measure = "unstructured",
+        data_type = "utf8",
+        nullable = TRUE,
+        col_hash = "h-notes-unstr",
+        blob = "cols/notes.arrow",
+        blob_col = "c0",
+        view = list(source_token = notes_tok, cast = "unstructured")
+      ),
+      list(
+        name = paste0(notes_tok, "_nominal"),
+        display_name = "Notes",
+        measure = "nominal",
+        data_type = "dictionary",
+        nullable = TRUE,
+        col_hash = "h-notes-nom",
+        blob = "cols/notes_nom.arrow",
+        blob_col = "c0",
+        levels = list("a", "b"),
+        view = list(source_token = notes_tok, cast = "nominal")
+      )
+    ),
+    view = list(
+      view_id = "v-unstr",
+      row_mask_hash = "rmh-unstr",
+      base_row = list(
+        blob = "rows/rows.arrow",
+        blob_col = "__base_row",
+        base_rows = 3L,
+        base_row_rev = 0L
+      ),
+      spec = structure(list(), names = character(0))
+    )
+  )
+  manifest <- file.path(tmp, "view.json")
+  jsonlite::write_json(v3_view, manifest, auto_unbox = TRUE)
+
+  ds <- jasp_dataset(manifest, dataset_id = "ds-u")
+  expect_identical(ds$column_meta(notes_tok)$measure, "unstructured")
+  expect_identical(ds$resolve_cast(notes_tok, "unstructured"), notes_tok)
+  expect_identical(ds$resolve_cast(notes_tok, "nominal"), paste0(notes_tok, "_nominal"))
+  expect_identical(jasp_slug_id(paste0(notes_tok, "_unstructured")), "Notes")
+  expect_identical(ds$decode_text(paste0("Column ", notes_tok, "_unstructured")), "Column Notes")
+})

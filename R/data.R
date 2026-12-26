@@ -1,13 +1,13 @@
 # Zero-copy Arrow dataset handles with enforced column projection, O(1) BLAKE3 fingerprinting,
 # unified `jasp-table-v3` JSON manifest support (`dataset` & `view`), and schema-gated D11 decoding.
 
-.VIEW_CAST_SUFFIXES <- c("_scale", "_nominal", "_ordinal")
-.VALID_VIEW_CASTS <- c("scale", "nominal", "ordinal")
+.VIEW_CAST_SUFFIXES <- c("_scale", "_nominal", "_ordinal", "_unstructured")
+.VALID_VIEW_CASTS <- c("scale", "nominal", "ordinal", "unstructured")
 .TOKEN_PREFIX <- "jasp_enc_hex_"
 .TOKEN_SUFFIX <- "_end"
 .TABLE_FORMAT_VERSION <- "jasp-table-v3"
 .INLINE_LEVELS_THRESHOLD <- 256L
-.VALID_MEASURES <- c("scale", "ordinal", "nominal")
+.VALID_MEASURES <- c("scale", "ordinal", "nominal", "unstructured")
 .VALID_SEMANTICS <- c("currency", "percent", "fixed", "scientific", "unit")
 .VALID_TABLE_DATA_TYPES <- c(
   "float64", "int64", "decimal128", "date32", "timestamp",
@@ -54,7 +54,8 @@
     return(if (isTRUE(ordered_dict)) "ordinal" else "nominal")
   }
   if (identical(data_type, "time")) return("ordinal")
-  if (data_type %in% c("boolean", "text")) return("nominal")
+  if (identical(data_type, "boolean")) return("nominal")
+  if (identical(data_type, "text")) return("unstructured")
   "scale"
 }
 
@@ -416,7 +417,7 @@ jasp_slug_id <- function(raw_id) {
   s <- as.character(raw_id)[1L]
   if (is.na(s) || !nzchar(s) || !grepl(.TOKEN_PREFIX, s, fixed = TRUE)) return(s)
 
-  pat <- "jasp_enc_hex_((?:[0-9a-f]{2})+)_end(?:_(?:scale|nominal|ordinal))?"
+  pat <- "jasp_enc_hex_((?:[0-9a-f]{2})+)_end(?:_(?:scale|nominal|ordinal|unstructured))?"
   m <- gregexpr(pat, s, perl = TRUE)[[1L]]
   if (length(m) == 1L && m[1L] == -1L) return(s)
   lens <- attr(m, "match.length")

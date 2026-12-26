@@ -154,7 +154,7 @@
     return(list(
       array       = arr,
       data_type   = "utf8",
-      measure     = measure_override %||% "nominal",
+      measure     = measure_override %||% "unstructured",
       format      = .normalize_column_format(fmt),
       levels      = NULL,
       levels_blob = NULL
