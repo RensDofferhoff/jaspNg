@@ -875,26 +875,35 @@ jasp_check <- function(mod, check_qml_options = FALSE) {
           warnings <- c(warnings, sprintf("%s.qml has controls not in options schema: %s",
                                           aname, paste(unknown, collapse = ", ")))
         }
-        # Also cross-check QML RadioButtonGroup / DropDown literal string values against opt_enum choices.
+        # Also cross-check QML RadioButtonGroup / DropDown literal string values against opt_enum choices
+        # (recursively across nested opt_list(item_schema = ...) schemas).
         qml_enums <- .extract_qml_enum_values(qml_text)
         if (length(qml_enums) > 0L && inherits(spec$options, "jasp_options_schema")) {
-          alias_to_field <- list()
-          for (fname in names(spec$options$fields)) {
-            fld <- spec$options$fields[[fname]]
-            if (identical(fld$kind, "enum")) {
-              keys <- unique(c(fname, .to_camel_case(fname), fld$alias))
-              keys <- keys[!is.null(keys) & nzchar(keys)]
-              for (k in keys) alias_to_field[[k]] <- fld
+          alias_to_choices <- list()
+          collect_enums <- function(sch) {
+            for (fname in names(sch$fields)) {
+              fld <- sch$fields[[fname]]
+              if (identical(fld$kind, "enum") && length(fld$choices) > 0L) {
+                keys <- unique(c(fname, .to_camel_case(fname), fld$alias))
+                keys <- keys[!is.null(keys) & nzchar(keys)]
+                for (k in keys) {
+                  alias_to_choices[[k]] <<- unique(c(alias_to_choices[[k]], fld$choices))
+                }
+              }
+              if (!is.null(fld$item_schema) && inherits(fld$item_schema, "jasp_options_schema")) {
+                collect_enums(fld$item_schema)
+              }
             }
           }
+          collect_enums(spec$options)
           for (ctrl_nm in names(qml_enums)) {
-            fld <- alias_to_field[[ctrl_nm]]
-            if (!is.null(fld) && length(fld$choices) > 0L) {
-              bad_vals <- setdiff(qml_enums[[ctrl_nm]], fld$choices)
+            choices <- alias_to_choices[[ctrl_nm]]
+            if (!is.null(choices) && length(choices) > 0L) {
+              bad_vals <- setdiff(qml_enums[[ctrl_nm]], choices)
               if (length(bad_vals) > 0L) {
                 warnings <- c(warnings, sprintf(
                   "%s.qml control '%s' emits value(s) [%s] not accepted by opt_enum choices [%s]",
-                  aname, ctrl_nm, paste(bad_vals, collapse = ", "), paste(fld$choices, collapse = ", ")
+                  aname, ctrl_nm, paste(bad_vals, collapse = ", "), paste(choices, collapse = ", ")
                 ))
               }
             }

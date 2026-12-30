@@ -462,11 +462,11 @@ jasp_eval_formula <- function(expression) {
 #' Safely parse a numeric or QML FormulaField option value into a scalar double.
 #' @export
 jasp_parse_formula_num <- function(val, default = NA_real_, name = "value", allow_inf = FALSE) {
-  if (is.null(val)) return(default)
+  val <- jasp_unwrap_scalar(val)
+  if (is.null(val) || (is.atomic(val) && length(val) == 0L)) return(default)
   if (is.list(val)) {
-    if (!is.null(val$value)) val <- val$value
-    else if (length(val) > 0L) val <- val[[1L]]
-    else return(default)
+    if (length(val) == 0L) return(default)
+    val <- val[[1L]]
   }
   if (is.logical(val)) {
     jasp_validation_error(sprintf("Invalid numeric value for '%s'.", name))
@@ -501,7 +501,7 @@ jasp_parse_formula_num <- function(val, default = NA_real_, name = "value", allo
 #' Extract raw trimmed formula string for table footnotes, falling back to `format(parsed_num)`.
 #' @export
 jasp_raw_formula_str <- function(val, parsed_num) {
-  if (is.list(val) && !is.null(val$value)) val <- val$value
+  val <- jasp_unwrap_scalar(val)
   if (is.character(val) && length(val) >= 1L && !is.na(val[1L]) && nzchar(trimws(val[1L]))) {
     return(trimws(val[1L]))
   }

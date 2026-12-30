@@ -451,6 +451,118 @@ jasp_slug_id <- function(raw_id) {
   paste0(out, collapse = "")
 }
 
+#' Build a clean, deterministic, D11-token-free ASCII node ID (wrapping `jasp_slug_id()`).
+#' E.g. `jasp_safe_slug_id("plot", col_token, 0L)` -> `"plot_0_Score_1a2b3c"`.
+#' @export
+jasp_safe_slug_id <- function(prefix, text = "", idx = NULL) {
+  pref <- jasp_slug_id(as.character(prefix)[1L])
+  txt <- if (is.null(text) || length(text) == 0L || is.na(text[1L])) "" else as.character(text)[1L]
+  slug <- jasp_slug_id(txt)
+  cleaned <- gsub("[^A-Za-z0-9_\\-]+", "_", slug, perl = TRUE)
+  cleaned <- gsub("^_+|_+$", "", cleaned, perl = TRUE)
+  if (!is.null(idx) && length(idx) > 0L && !is.na(idx[1L])) {
+    idx_s <- as.character(idx[1L])
+    if (nzchar(cleaned)) paste0(pref, "_", idx_s, "_", cleaned) else paste0(pref, "_", idx_s)
+  } else {
+    if (nzchar(cleaned)) paste0(pref, "_", cleaned) else pref
+  }
+}
+
+#' Format a factor level cleanly (integers and integral floats without `.0`,
+#' booleans as `"TRUE"`/`"FALSE"`, factors and strings intact, `NULL`/`NA` -> `""`).
+#' Supports both scalar values and vectors.
+#' @export
+jasp_format_level <- function(val) {
+  if (is.null(val) || length(val) == 0L) return("")
+  if (length(val) > 1L) {
+    if (is.list(val)) {
+      return(vapply(val, jasp_format_level, character(1L)))
+    }
+    return(vapply(seq_along(val), function(i) jasp_format_level(val[i]), character(1L)))
+  }
+  if (is.list(val)) return(jasp_format_level(val[[1L]]))
+  if (is.factor(val)) {
+    s <- as.character(val)
+    return(if (is.na(s)) "" else s)
+  }
+  if (is.logical(val)) {
+    if (is.na(val)) return("")
+    return(if (isTRUE(val)) "TRUE" else "FALSE")
+  }
+  if (is.integer(val)) {
+    if (is.na(val)) return("")
+    return(as.character(val))
+  }
+  if (inherits(val, "Date")) {
+    if (is.na(val)) return("")
+    return(format(val, "%Y-%m-%d"))
+  }
+  if (inherits(val, "POSIXt")) {
+    if (is.na(val)) return("")
+    return(format(as.POSIXct(val), "%Y-%m-%d %H:%M:%S", tz = "UTC"))
+  }
+  if (is.numeric(val)) {
+    if (is.nan(val)) return("NaN")
+    if (is.na(val)) return("")
+    if (is.infinite(val)) return(if (val > 0) "Inf" else "-Inf")
+    if (val == trunc(val) && abs(val) < 1e15) {
+      return(sprintf("%.0f", if (val == 0) 0 else val))
+    }
+    return(as.character(val))
+  }
+  s <- as.character(val)[1L]
+  if (is.na(s)) "" else s
+}
+
+#' Format a model term (character vector of column tokens, `"a:b"` string, or
+#' `list(components = ...)` term entry) into D11-decoded display labels joined by `sep`.
+#' @export
+jasp_format_term <- function(term, data = NULL, sep = " * ") {
+  if (is.null(term) || length(term) == 0L) return("")
+
+  resolve_one <- function(s) {
+    if (is.na(s) || !nzchar(s)) return("")
+    d <- if (!is.null(data)) {
+      if (inherits(data, "jasp_dataset") || inherits(data, "jasp_dataset_view")) {
+        data$display_name(s)
+      } else if (is.function(data)) {
+        data(s)
+      } else if (is.character(data) || is.list(data)) {
+        jasp_safe_lookup(data, s, default = s)
+      } else {
+        s
+      }
+    } else {
+      jasp_decode(s)
+    }
+    if (is.character(d) && length(d) == 1L && !is.na(d) && startsWith(d, .TOKEN_PREFIX)) {
+      dec <- decode_jasp_token(d)
+      if (!is.null(dec) && nzchar(dec)) return(dec)
+    }
+    as.character(d)[1L]
+  }
+
+  if (is.list(term)) {
+    if (!is.null(names(term)) && ("components" %in% names(term))) {
+      parts <- as.character(unlist(term[["components"]], use.names = FALSE))
+    } else {
+      parts <- as.character(unlist(term, use.names = FALSE))
+    }
+  } else if (is.character(term) && length(term) == 1L) {
+    if (is.na(term) || !nzchar(term)) return("")
+    parts <- trimws(strsplit(term, "\\s*[:*\u00d7]\\s*", perl = TRUE)[[1L]])
+    parts <- parts[nzchar(parts)]
+    if (length(parts) == 0L) return(resolve_one(term))
+  } else {
+    parts <- as.character(term)
+  }
+
+  parts <- parts[!is.na(parts) & nzchar(parts)]
+  if (length(parts) == 0L) return("")
+  labels <- vapply(parts, resolve_one, character(1L), USE.NAMES = FALSE)
+  paste(labels, collapse = sep)
+}
+
 #' Return canonical JASP factor level order for a vector or factor.
 #'
 #' Preserves `levels(x)` for factors/ordered factors (including Arrow Dictionary columns),

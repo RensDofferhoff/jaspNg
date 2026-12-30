@@ -693,6 +693,66 @@ jasp_footnote <- function(id, text, target = "table", row = NULL, col = NULL) {
   list(id = as.character(id)[1L], text = as.character(text)[1L], target = tgt)
 }
 
+#' Normalize plain strings, character vectors, or mixed lists of strings and `jasp_footnote()`
+#' objects into a clean list of D11-safe `jasp_footnote` objects (dropping `NULL`, `NA`, and
+#' empty/whitespace-only entries). Returns `NULL` when empty.
+#' @export
+jasp_make_footnotes <- function(texts, prefix = "fn") {
+  if (is.null(texts) || length(texts) == 0L) return(NULL)
+  pref <- as.character(prefix)[1L]
+  if (is.na(pref) || !nzchar(pref)) pref <- "fn"
+
+  # Support a single jasp_footnote() object passed directly
+  if (is.list(texts) && !is.null(names(texts)) && all(c("id", "text") %in% names(texts))) {
+    texts <- list(texts)
+  }
+
+  items <- if (is.list(texts)) texts else as.list(texts)
+  out <- list()
+  idx <- 0L
+
+  add_text <- function(txt) {
+    if (is.null(txt) || length(txt) == 0L) return(invisible(NULL))
+    for (s in as.character(txt)) {
+      if (is.na(s)) next
+      trimmed <- trimws(s)
+      if (!nzchar(trimmed)) next
+      idx <<- idx + 1L
+      out[[length(out) + 1L]] <<- jasp_footnote(
+        id   = jasp_slug_id(paste0(pref, "_", idx)),
+        text = trimmed
+      )
+    }
+    invisible(NULL)
+  }
+
+  for (item in items) {
+    if (is.null(item)) next
+    if (is.list(item) && !is.null(names(item)) && ("text" %in% names(item))) {
+      raw_txt <- item[["text"]]
+      if (is.null(raw_txt) || length(raw_txt) == 0L || is.na(raw_txt[1L])) next
+      txt_s <- trimws(as.character(raw_txt)[1L])
+      if (!nzchar(txt_s)) next
+      raw_id <- item[["id"]]
+      fn_id <- if (!is.null(raw_id) && length(raw_id) > 0L && !is.na(raw_id[1L]) && nzchar(as.character(raw_id)[1L])) {
+        jasp_slug_id(as.character(raw_id)[1L])
+      } else {
+        idx <- idx + 1L
+        jasp_slug_id(paste0(pref, "_", idx))
+      }
+      tgt <- item[["target"]] %||% "table"
+      out[[length(out) + 1L]] <- list(id = fn_id, text = txt_s, target = tgt)
+    } else if (is.character(item)) {
+      add_text(item)
+    } else if (is.atomic(item)) {
+      add_text(item)
+    }
+  }
+
+  if (length(out) == 0L) return(NULL)
+  out
+}
+
 # ── Ergonomic `jasp_report()` builder ─────────────────────────────────────────
 
 #' Create a `neo-v2` Report builder with progressive streaming, `optional()` limits,
@@ -814,7 +874,8 @@ jasp_report <- function(output_dir = NULL) {
     )
     if (!is.null(norm_rows)) node$rows <- norm_rows
     if (!is.null(rows_ref)) node$rowsRef <- as.character(rows_ref)[1L]
-    if (!is.null(footnotes) && length(footnotes) > 0L) node$footnotes <- I(unname(footnotes))
+    norm_footnotes <- jasp_make_footnotes(footnotes, prefix = paste0(jasp_slug_id(as.character(id)[1L]), "_fn"))
+    if (!is.null(norm_footnotes) && length(norm_footnotes) > 0L) node$footnotes <- I(unname(norm_footnotes))
     if (!is.null(export)) node$export <- .sanitize_json_object(export, arg_name = "export")
     upsert(node)
   }

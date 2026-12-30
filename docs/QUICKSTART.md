@@ -213,6 +213,33 @@ MyAnalysis <- jaspNg::jasp_analysis("MyAnalysis", options = MyOptions) %jasp% fu
 - **Multi-tab UIs (e.g. Plot Builder):** Declare `plot_tabs = opt_list(item_schema = jasp_options(...))` and loop over `opts$plot_tabs` *outside* a per-tab `jasp_step(data$select(tab_cols), tab)`. Editing Tab 2 never recomputes Tab 1, and Salsa Mode B tracks only the fields read inside *that* tab — automatically ignoring unread UI-only fields like auto-numbered `"Plot 1"`/`"Plot 2"` tab titles.
 - **Avoid monolithic steps:** Passing the whole `opts` object into a single `jasp_step()` that loops internally tracks `opts$selectedVariables` / `opts$plot_tabs` at the top-level list field, invalidating the whole step on any reorder or edit. Always loop outside the step and pass each element in.
 
+### Declarative QML Options, `ComponentsList`, QML Types & Plain Footnotes
+
+`jasp_options()` handles JASP QML wire conventions automatically (two-layer normalization matching Python's `jasp.qml`): `$jaspFloat` sentinels (`Inf`/`-Inf`/`NaN`), `{value, types}` envelopes, `ComponentsList` 1-element scalar wrappers (`list("0.5")` → `0.5`), and blank-widget fallback to `default` (including `default = NULL` for optional fields).
+
+```r
+FactorRowSchema <- jaspNg::jasp_options(
+  value      = jaspNg::opt_string(default = ""),
+  indicators = jaspNg::opt_vars(default = character(0)),
+  mode       = jaspNg::opt_enum(c("additive", "multiplicative"), default = "additive")
+)
+
+RichOptions <- jaspNg::jasp_options(
+  variables   = jaspNg::opt_vars(default = character(0)),
+  pairs       = jaspNg::opt_pairs(default = list(), min_numeric_levels = 2L),
+  model_terms = jaspNg::opt_terms(default = list(), include_nuisance = TRUE),
+  post_hoc    = jaspNg::opt_terms(default = list(), include_nuisance = FALSE),
+  ci_level    = jaspNg::opt_ci(default = 0.95),          # accepts 0.95, 95, "95%" -> 0.95
+  opacity     = jaspNg::opt_proportion(default = 0.5),   # accepts 0.5, 50, "50%"  -> 0.5
+  seed        = jaspNg::opt_int(default = NULL),         # blank "" / NULL / list() -> NULL
+  factors     = jaspNg::opt_list(default = list(), item_schema = FactorRowSchema)
+)
+```
+
+- **QML measurement types (Salsa-tracked):** Call `jasp_qml_type(opts, "dependent")`, `jasp_qml_types(opts, "variables")`, or `jasp_qml_type_map(opts, "variables")` (which returns e.g. `c(A = "nominal", B = "scale")`). Each accessor works on nested `item_schema` rows too and records a Salsa Mode B read so changes in measurement level soundly invalidate cached steps.
+- **`ComponentsList` (`item_schema`):** Preserves 1-key row dicts like `list(value = "EmptyTab")`, splits `jsonlite::fromJSON()` `data.frame` arrays into validated `jasp_options` rows, and lets `jasp_check(MODULE, check_qml_options = TRUE)` verify nested child controls and enums recursively.
+- **Plain-string footnotes:** `report$table(..., footnotes = c("Welch t-test.", "Two-sided p-value."))` (or mixed strings + `jasp_footnote(...)`) automatically normalizes via `jasp_make_footnotes()`, dropping `NULL`/`NA`/`""` and slugging D11 tokens out of footnote IDs.
+
 ### Emitting Invisible Machine-Readable Data (`export =` & `report$data()`)
 
 To expose structured summaries to NEO R Syntax (`jasp`), Autostat Report scripts, and AI/MCP clients without rendering extra UI clutter, attach `export = list(...)` to any node or emit standalone invisible `DataNode`s via `report$data()`:

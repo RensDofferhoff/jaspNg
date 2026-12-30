@@ -206,6 +206,16 @@ jasp_decode_value <- function(blob) {
       push(charToRaw(k), charToRaw("="))
       .append_arg_chunks(chunks_env, .subset2(raw_list, k), value_keys, skip_tracked_opts = FALSE)
     }
+    qt <- attr(obj, "qml_types")
+    if (!is.null(qt) && length(qt) > 0L) {
+      qt_nms <- sort(names(qt))
+      push(charToRaw(sprintf("QML_TYPES:%d{", length(qt_nms))))
+      for (k in qt_nms) {
+        push(charToRaw(k), charToRaw("="))
+        .append_arg_chunks(chunks_env, qt[[k]], value_keys, skip_tracked_opts = FALSE)
+      }
+      push(charToRaw("}"))
+    }
     push(charToRaw("}"))
     return(invisible(NULL))
   }
@@ -355,10 +365,16 @@ hash_step_key <- function(module, qualname, version, named_args, dot_args = list
     opt_keys <- sort(unique(as.character(trace_spec$read_opts)))
     for (opt_obj in tracked_opts_list) {
       raw_opt <- unclass(opt_obj)
+      qt <- attr(opt_obj, "qml_types")
       for (k in opt_keys) {
         chunks_env$n <- chunks_env$n + 1L
         chunks_env$buf[[chunks_env$n]] <- charToRaw(paste0("O:", k, "="))
         .append_arg_chunks(chunks_env, .subset2(raw_opt, k), value_keys, skip_tracked_opts = FALSE)
+        if (!is.null(qt) && !is.null(qt[[k]])) {
+          chunks_env$n <- chunks_env$n + 1L
+          chunks_env$buf[[chunks_env$n]] <- charToRaw(paste0("OT:", k, "="))
+          .append_arg_chunks(chunks_env, qt[[k]], value_keys, skip_tracked_opts = FALSE)
+        }
       }
     }
   }
