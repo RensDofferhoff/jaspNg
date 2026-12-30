@@ -12,6 +12,16 @@ export(jasp_with_seed)
 export(jasp_strip_srcref)
 export(jasp_strip_model_env)
 
+# CRAN bridge helpers
+export(jasp_backtick)
+export(jasp_alias_map)
+export(jasp_rename_to_safe)
+export(jasp_decode_aliases)
+export(jasp_safe_formula)
+export(jasp_to_numeric)
+export(jasp_to_factor)
+export(jasp_with_optional_seed)
+
 # Data handles & D11 decoding
 export(decode_jasp_token)
 export(jasp_slug_id)

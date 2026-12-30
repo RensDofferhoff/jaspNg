@@ -72,23 +72,112 @@ jasp_strip_srcref <- function(x) {
   x
 }
 
-#' Strip enclosing local evaluation frame from `lm`/`glm`/formula-bearing models before caching.
+#' Recursively strip enclosing local evaluation frames from `lm`/`glm`/formula-bearing models
+#' before caching, while preserving S3 classes, attributes, and function/family closures.
 #' @export
-jasp_strip_model_env <- function(fit) {
-  if (is.list(fit)) {
-    if (!is.null(fit$terms) && inherits(fit$terms, "terms")) {
-      attr(fit$terms, ".Environment") <- baseenv()
+jasp_strip_model_env <- function(fit, max_depth = 8L) {
+  if (missing(fit)) return(quote(expr = ))
+  if (identical(fit, quote(expr = ))) return(quote(expr = ))
+  max_depth <- suppressWarnings(as.integer(max_depth)[1L])
+  if (is.na(max_depth) || max_depth < 0L) max_depth <- 0L
+
+  active <- new.env(hash = TRUE, parent = emptyenv())
+  skip_attrs <- c(
+    "names", "class", "row.names", "dim", "dimnames",
+    "levels", ".Environment", "srcref", "srcfile", "wholeSrcref", "tzone", "units"
+  )
+
+  walk <- function(x, depth) {
+    if (missing(x) || identical(x, quote(expr = ))) return(quote(expr = ))
+    if (is.null(x) || is.environment(x) || is.function(x) || is.symbol(x) || isS4(x)) {
+      return(x)
     }
-    if (!is.null(fit$formula) && inherits(fit$formula, "formula")) {
-      environment(fit$formula) <- baseenv()
-    }
-    if (!is.null(fit$model)) {
-      mt <- attr(fit$model, "terms")
-      if (!is.null(mt)) {
-        attr(mt, ".Environment") <- baseenv()
-        attr(fit$model, "terms") <- mt
+
+    if (inherits(x, "formula") || inherits(x, "terms")) {
+      env_attr <- attr(x, ".Environment", exact = TRUE)
+      if (!identical(env_attr, baseenv())) {
+        attr(x, ".Environment") <- baseenv()
       }
     }
+
+    if (depth >= max_depth) {
+      return(x)
+    }
+
+    has_children <- is.list(x) || is.call(x) || is.expression(x)
+    attrs <- attributes(x)
+    has_walkable_attrs <- !is.null(attrs) && any(!(names(attrs) %in% skip_attrs))
+    if (!has_children && !has_walkable_attrs) {
+      return(x)
+    }
+
+    addr <- jasp_sexp_addr(x)
+    if (exists(addr, envir = active, inherits = FALSE)) {
+      return(x)
+    }
+    assign(addr, TRUE, envir = active)
+    on.exit({
+      if (exists(addr, envir = active, inherits = FALSE)) {
+        rm(list = addr, envir = active)
+      }
+    }, add = TRUE)
+
+    next_depth <- depth + 1L
+
+    if (is.list(x)) {
+      n <- length(x)
+      if (n > 0L) {
+        saved_attrs <- attributes(x)
+        raw_x <- NULL
+        for (i in seq_len(n)) {
+          if (identical(.subset2(x, i), quote(expr = ))) next
+          el <- .subset2(x, i)
+          if (is.null(el) || is.environment(el) || is.function(el) || is.symbol(el) || isS4(el)) next
+          if (is.atomic(el) && is.null(attributes(el))) next
+          new_el <- walk(el, next_depth)
+          if (!identical(jasp_sexp_addr(new_el), jasp_sexp_addr(el))) {
+            if (is.null(raw_x)) raw_x <- unclass(x)
+            raw_x[[i]] <- new_el
+          }
+        }
+        if (!is.null(raw_x)) {
+          attributes(raw_x) <- saved_attrs
+          x <- raw_x
+        }
+      }
+    } else if (is.call(x) || is.expression(x)) {
+      n <- length(x)
+      if (n > 0L) {
+        for (i in seq_len(n)) {
+          if (identical(x[[i]], quote(expr = ))) next
+          el <- x[[i]]
+          if (is.null(el) || is.environment(el) || is.function(el) || is.symbol(el) || isS4(el)) next
+          if (is.atomic(el) && is.null(attributes(el))) next
+          new_el <- walk(el, next_depth)
+          if (!identical(jasp_sexp_addr(new_el), jasp_sexp_addr(el))) {
+            x[[i]] <- new_el
+          }
+        }
+      }
+    }
+
+    if (has_walkable_attrs) {
+      anames <- names(attrs)
+      for (anm in anames) {
+        if (!nzchar(anm) || (anm %in% skip_attrs)) next
+        if (identical(attr(x, anm, exact = TRUE), quote(expr = ))) next
+        aval <- attr(x, anm, exact = TRUE)
+        if (is.null(aval) || is.environment(aval) || is.function(aval) || is.symbol(aval) || isS4(aval)) next
+        if (is.atomic(aval) && is.null(attributes(aval))) next
+        new_aval <- walk(aval, next_depth)
+        if (!identical(jasp_sexp_addr(new_aval), jasp_sexp_addr(aval))) {
+          attr(x, anm) <- new_aval
+        }
+      }
+    }
+
+    x
   }
-  fit
+
+  walk(fit, 0L)
 }
