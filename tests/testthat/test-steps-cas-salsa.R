@@ -282,3 +282,122 @@ test_that("LocalDiskCas enforces max_total_bytes LRU eviction", {
   expect_null(cas$get("aaaa"))
   expect_false(is.null(cas$get("cccc")))
 })
+
+test_that("character vector hashing preserves element boundaries, NA vs empty, encoding, and stays fast at 30k", {
+  k <- function(x) hash_step_key("m", "f", 1L, list(x = x))
+
+  expect_false(identical(k(c("ab", "c")), k(c("a", "bc"))))
+  expect_false(identical(k(c("a", NA_character_)), k(c("a", ""))))
+
+  s_utf8 <- "caf\u00e9"
+  s_lat1 <- iconv(s_utf8, from = "UTF-8", to = "latin1")
+  expect_identical(k(s_utf8), k(s_lat1))
+
+  big_chr <- paste0("row_", seq_len(30000L))
+  t0 <- proc.time()[["elapsed"]]
+  kb <- k(big_chr)
+  dt_ms <- (proc.time()[["elapsed"]] - t0) * 1000
+  expect_true(nzchar(kb))
+  expect_lt(dt_ms, 50)
+  expect_false(identical(kb, k(c(big_chr[-30000L], "row_other"))))
+})
+
+test_that("plain named lists hash order-independently and stay distinct from S3-classed lists", {
+  k <- function(x) hash_step_key("m", "f", 1L, list(x = x))
+
+  expect_identical(k(list(b = 1, a = 2)), k(list(a = 2, b = 1)))
+  expect_false(identical(
+    k(list(a = 2, b = 1)),
+    k(structure(list(a = 2, b = 1), class = "my_cls"))
+  ))
+})
+
+test_that("CAS default caps are 512/128 MiB and disk-only skip tombstones prevent re-encoding across fresh instances", {
+  expect_equal(DEFAULT_MAX_CAS_BYTES, 512 * 1024 * 1024)
+  expect_equal(DEFAULT_MAX_CACHE_BYTES, 128 * 1024 * 1024)
+
+  # Tombstone decode guard + atomic overwrite by real blob
+  tomb_e <- .make_skip_tombstone("E")
+  expect_identical(.skip_tombstone_reason(tomb_e), "E")
+  expect_error(jasp_decode_value(tomb_e), regexp = "tombstone")
+
+  td <- tempfile("jasp_tomb_")
+  dir.create(td)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  cas_rep <- jasp_local_disk_cas(file.path(td, "rep"))
+  rep_key <- paste(rep("a", 64), collapse = "")
+  cas_rep$put(rep_key, tomb_e)
+  expect_identical(.skip_tombstone_reason(cas_rep$get(rep_key)), "E")
+  real_enc <- jasp_encode_value(list(ok = 123L))
+  cas_rep$put(rep_key, real_enc$blob)
+  expect_equal(jasp_decode_value(cas_rep$get(rep_key)), list(ok = 123L))
+
+  # 1. Mode A too-large tombstone ("L") skips re-encoding on fresh CAS handle
+  enc_calls <- 0L
+  orig_enc <- jasp_encode_value
+  large_dir <- file.path(td, "large_a")
+
+  large_step <- jasp_step(name = "large_a", cache = "auto", max_cache_bytes = 256L) %jasp% function(n) {
+    Sys.sleep(0.02)
+    seq_len(n) + 0.5
+  }
+  an_large <- jasp_analysis(name = "LargeA", input_mode = "none") %jasp% function(opts) {
+    v <- large_step(500L)
+    r <- jasp_report()
+    r$text("len", as.character(length(v)))
+    r
+  }
+
+  testthat::local_mocked_bindings(
+    jasp_encode_value = function(val) {
+      enc_calls <<- enc_calls + 1L
+      orig_enc(val)
+    },
+    .package = "jaspNg"
+  )
+
+  expect_warning(
+    r1 <- jasp_run_analysis(an_large, NULL, list(), cache = jasp_local_disk_cas(large_dir), cas_threshold_ms = 15),
+    regexp = "exceeding max_cache_bytes"
+  )
+  expect_equal(r1$stats$misses_skipped_large, 1L)
+  expect_equal(enc_calls, 1L)
+
+  r2 <- jasp_run_analysis(an_large, NULL, list(), cache = jasp_local_disk_cas(large_dir), cas_threshold_ms = 15)
+  expect_equal(r2$stats$misses_skipped_large, 1L)
+  expect_equal(r2$stats$hits, 0L)
+  expect_equal(enc_calls, 1L)
+
+  # 2. Mode B (Salsa) slow-encode tombstone ("E") skips re-encoding on fresh CAS handle
+  enc_calls_s <- 0L
+  salsa_dir <- file.path(td, "slow_salsa")
+  Opts <- jasp_options(x = opt_int(default = 5L), noise = opt_bool(default = FALSE))
+  slow_salsa_step <- jasp_step(name = "slow_salsa", cache = "auto") %jasp% function(opts) {
+    Sys.sleep(0.02)
+    opts$x * 3L
+  }
+  an_salsa <- jasp_analysis(name = "SlowSalsa", options = Opts, input_mode = "none") %jasp% function(opts) {
+    v <- slow_salsa_step(opts)
+    r <- jasp_report()
+    r$text("v", as.character(v))
+    r
+  }
+
+  testthat::local_mocked_bindings(
+    jasp_encode_value = function(val) {
+      enc_calls_s <<- enc_calls_s + 1L
+      if (is.numeric(val) || is.integer(val)) Sys.sleep(0.03)
+      orig_enc(val)
+    },
+    .package = "jaspNg"
+  )
+
+  s1 <- jasp_run_analysis(an_salsa, NULL, list(x = 5L, noise = FALSE), cache = jasp_local_disk_cas(salsa_dir), cas_threshold_ms = 15)
+  expect_equal(s1$stats$misses_skipped_slow_encode, 1L)
+  expect_equal(enc_calls_s, 2L) # 1 step payload + 1 Salsa index
+
+  s2 <- jasp_run_analysis(an_salsa, NULL, list(x = 5L, noise = TRUE), cache = jasp_local_disk_cas(salsa_dir), cas_threshold_ms = 15)
+  expect_equal(s2$stats$misses_skipped_slow_encode, 1L)
+  expect_equal(enc_calls_s, 2L) # no re-encode on fresh handle!
+})

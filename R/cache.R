@@ -2,12 +2,28 @@
 # deterministic BLAKE3 step keys with O(1) STEP_REF DAG provenance, and Salsa dependency index.
 
 .CAS_MAGIC <- charToRaw("JCAS1")
-.TAG_R_ARROW_LZ4 <- as.raw(10L)
-.TAG_R_QS2_ZSTD  <- as.raw(11L)
-.TAG_R_RDS_RAW   <- as.raw(12L)
+.TAG_SKIP_TOMBSTONE <- as.raw(0L)
+.TAG_R_ARROW_LZ4    <- as.raw(10L)
+.TAG_R_QS2_ZSTD     <- as.raw(11L)
+.TAG_R_RDS_RAW      <- as.raw(12L)
 
-DEFAULT_MAX_CAS_BYTES   <- 256 * 1024 * 1024  # 256 MiB per-analysis mtime-LRU cap
-DEFAULT_MAX_CACHE_BYTES <- 64  * 1024 * 1024  # 64 MiB default auto-cache blob cap
+DEFAULT_MAX_CAS_BYTES   <- 512 * 1024 * 1024  # 512 MiB per-analysis mtime-LRU cap
+DEFAULT_MAX_CACHE_BYTES <- 128 * 1024 * 1024  # 128 MiB default auto-cache blob cap
+
+.make_skip_tombstone <- function(reason) {
+  c(.CAS_MAGIC, .TAG_SKIP_TOMBSTONE, charToRaw(as.character(reason)[1L]))
+}
+
+.skip_tombstone_reason <- function(blob) {
+  if (!is.raw(blob) || length(blob) < 6L ||
+      !identical(blob[1:5], .CAS_MAGIC) ||
+      !identical(blob[6L], .TAG_SKIP_TOMBSTONE)) {
+    return(NULL)
+  }
+  if (length(blob) <= 6L) return("E")
+  r <- rawToChar(blob[7:length(blob)])
+  if (nzchar(r)) r else "E"
+}
 
 #' Create a local disk Content-Addressed Store (`<root>/<blake3_hex>`) with atomic writes
 #' and mtime-based LRU eviction bounded by `max_total_bytes`.
@@ -37,8 +53,20 @@ jasp_local_disk_cas <- function(root, max_total_bytes = DEFAULT_MAX_CAS_BYTES) {
   cas$put <- function(key, blob, overwrite = FALSE) {
     target <- path_for(key)
     if (!isTRUE(overwrite) && file.exists(target)) {
-      try(Sys.setFileTime(target, Sys.time()), silent = TRUE)
-      return(invisible(NULL))
+      allow_overwrite <- FALSE
+      if (is.null(.skip_tombstone_reason(blob))) {
+        sz <- file.info(target)$size
+        if (!is.na(sz) && sz <= 8) {
+          existing <- tryCatch(readBin(target, what = "raw", n = 8L), error = function(e) NULL)
+          if (!is.null(existing) && !is.null(.skip_tombstone_reason(existing))) {
+            allow_overwrite <- TRUE
+          }
+        }
+      }
+      if (!allow_overwrite) {
+        try(Sys.setFileTime(target, Sys.time()), silent = TRUE)
+        return(invisible(NULL))
+      }
     }
     tmp <- file.path(cas$root, sprintf(".tmp-%d-%06d", Sys.getpid(), sample.int(999999L, 1L)))
     ok <- FALSE
@@ -121,7 +149,7 @@ jasp_encode_value <- function(value) {
 
   # Fast qs2 zstd serialization (general R objects: lm, glm, aov, lists, matrices, factors, S3/S4/S7)
   if (requireNamespace("qs2", quietly = TRUE)) {
-    raw_bytes <- qs2::qs_serialize(value, compress_level = 3L)
+    raw_bytes <- qs2::qs_serialize(value, compress_level = 1L)
     return(list(blob = c(.CAS_MAGIC, .TAG_R_QS2_ZSTD, raw_bytes), codec = "r_qs2_zstd"))
   }
 
@@ -136,6 +164,9 @@ jasp_decode_value <- function(blob) {
     stop("Invalid JASP CAS blob header", call. = FALSE)
   }
   tag <- blob[6L]
+  if (identical(tag, .TAG_SKIP_TOMBSTONE)) {
+    stop("Cannot decode CAS skip tombstone", call. = FALSE)
+  }
   body <- blob[7:length(blob)]
 
   if (identical(tag, .TAG_R_ARROW_LZ4)) {
@@ -159,10 +190,18 @@ jasp_decode_value <- function(blob) {
   push <- function(...) {
     dots <- list(...)
     n <- chunks_env$n
+    buf <- chunks_env$buf
+    cap <- length(buf)
+    needed <- n + length(dots)
+    if (needed > cap) {
+      new_cap <- max(cap * 2L, needed, 32L)
+      length(buf) <- new_cap
+    }
     for (d in dots) {
       n <- n + 1L
-      chunks_env$buf[[n]] <- d
+      buf[[n]] <- d
     }
+    chunks_env$buf <- buf
     chunks_env$n <- n
   }
 
@@ -237,13 +276,10 @@ jasp_decode_value <- function(blob) {
     return(invisible(NULL))
   }
 
-  if (is.atomic(obj) && is.null(dim(obj)) && is.null(class(obj))) {
+  if (is.atomic(obj) && is.null(dim(obj)) && is.null(attributes(obj))) {
     push(charToRaw(paste0("ATOM:", typeof(obj), ":", length(obj), ":")))
     if (is.character(obj)) {
-      for (s in obj) {
-        if (is.na(s)) push(as.raw(0xFFL), as.raw(0L))
-        else push(as.raw(0x01L), charToRaw(enc2utf8(s)), as.raw(0L))
-      }
+      push(serialize(enc2utf8(obj), NULL, xdr = FALSE))
     } else if (is.double(obj) || is.integer(obj) || is.logical(obj) || is.raw(obj)) {
       push(obj)
     } else {
@@ -264,7 +300,7 @@ jasp_decode_value <- function(blob) {
     return(invisible(NULL))
   }
 
-  if (is.list(obj) && is.null(class(obj))) {
+  if (is.list(obj) && !is.object(obj) && (is.null(attributes(obj)) || identical(names(attributes(obj)), "names"))) {
     nms <- names(obj)
     if (!is.null(nms) && all(nzchar(nms))) {
       ord_nms <- sort(nms)

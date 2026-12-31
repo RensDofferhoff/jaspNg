@@ -369,12 +369,27 @@ jasp_progress <- function(message, total = NULL, min_interval_s = 0.2) {
                          value_keys = ctx$value_keys, code_digest = code_digest)
     blob <- ctx$cache$get(key)
     if (!is.null(blob)) {
-      val <- jasp_decode_value(blob)
-      ctx$stats$hits <- ctx$stats$hits + 1L
-      if (!(key %in% ctx$used_keys)) ctx$used_keys <- c(ctx$used_keys, key)
-      .register_value_keys(ctx, val, key)
-      jasp_check_cancelled()
-      return(val)
+      skip_reason <- .skip_tombstone_reason(blob)
+      if (is.null(skip_reason)) {
+        val <- jasp_decode_value(blob)
+        ctx$stats$hits <- ctx$stats$hits + 1L
+        if (!(key %in% ctx$used_keys)) ctx$used_keys <- c(ctx$used_keys, key)
+        .register_value_keys(ctx, val, key)
+        jasp_check_cancelled()
+        return(val)
+      }
+      if (identical(meta$cache, "auto")) {
+        if (identical(skip_reason, "L")) {
+          ctx$stats$misses_skipped_large <- ctx$stats$misses_skipped_large + 1L
+        } else {
+          ctx$stats$misses_skipped_slow_encode <- ctx$stats$misses_skipped_slow_encode + 1L
+        }
+        val <- invoke_scoped()
+        jasp_check_cancelled()
+        .register_value_keys(ctx, val, key)
+        return(val)
+      }
+      # cache == "always": ignore tombstone and fall through to recompute & overwrite.
     }
 
     t0 <- proc.time()[["elapsed"]]
@@ -398,6 +413,22 @@ jasp_progress <- function(message, total = NULL, min_interval_s = 0.2) {
       if (!is.null(th) && identical(th, tr_spec$trace_hash)) {
         blob <- ctx$cache$get(tr_spec$blob_key)
         if (!is.null(blob)) {
+          skip_reason <- .skip_tombstone_reason(blob)
+          if (!is.null(skip_reason)) {
+            if (identical(meta$cache, "auto")) {
+              if (identical(skip_reason, "L")) {
+                ctx$stats$misses_skipped_large <- ctx$stats$misses_skipped_large + 1L
+              } else {
+                ctx$stats$misses_skipped_slow_encode <- ctx$stats$misses_skipped_slow_encode + 1L
+              }
+              val <- invoke_scoped()
+              jasp_check_cancelled()
+              .register_value_keys(ctx, val, tr_spec$blob_key)
+              return(val)
+            }
+            # cache == "always": break out to miss path and overwrite tombstone.
+            break
+          }
           # Propagate the hit step's recorded reads into any enclosing parent Salsa step!
           parent_tr <- .active_read_tracker()
           if (!is.null(parent_tr)) {
@@ -450,8 +481,8 @@ jasp_progress <- function(message, total = NULL, min_interval_s = 0.2) {
   trace_hash <- .hash_salsa_trace(trace_spec, tracked$opts, tracked$datasets, ctx$value_keys)
   blob_key <- jasp_blake3_chunks(list(charToRaw(base_key), as.raw(0L), charToRaw(trace_hash)))
 
-  persisted <- .maybe_persist_step(ctx, meta, step_mod, step_name, blob_key, val, elapsed_ms)
-  if (isTRUE(persisted)) {
+  outcome <- .maybe_persist_step(ctx, meta, step_mod, step_name, blob_key, val, elapsed_ms)
+  if (outcome %in% c("persisted", "tombstone")) {
     trace_spec$trace_hash <- trace_hash
     trace_spec$blob_key   <- blob_key
     # Replace duplicate trace_hash if present, else append
@@ -468,16 +499,18 @@ jasp_progress <- function(message, total = NULL, min_interval_s = 0.2) {
     (identical(meta$cache, "auto") && elapsed_ms >= ctx$cas_threshold_ms)
   if (!should_persist) {
     ctx$stats$misses_skipped_fast <- ctx$stats$misses_skipped_fast + 1L
-    return(FALSE)
+    return("none")
   }
+  t_enc <- proc.time()[["elapsed"]]
   enc <- jasp_encode_value(val)
+  encode_ms <- (proc.time()[["elapsed"]] - t_enc) * 1000.0
   if (is.null(enc)) {
     ctx$stats$misses_skipped_unserializable <- ctx$stats$misses_skipped_unserializable + 1L
     warning(sprintf(
       "[jasp.step] '%s.%s' returned an object containing an external pointer/connection; skipping CAS write. Use cache = 'never' or return plain R data.",
       step_mod, step_name
     ), call. = FALSE)
-    return(FALSE)
+    return("none")
   }
   if (!is.null(meta$max_cache_bytes) && length(enc$blob) > meta$max_cache_bytes) {
     ctx$stats$misses_skipped_large <- ctx$stats$misses_skipped_large + 1L
@@ -485,13 +518,19 @@ jasp_progress <- function(message, total = NULL, min_interval_s = 0.2) {
       "[jasp.step] '%s.%s' produced a %.1f MiB blob exceeding max_cache_bytes=%.1f MiB; skipping CAS write. Strip formula environments (`jasp_strip_model_env`) or pass `jasp_dataset_view` instead of raw frames.",
       step_mod, step_name, length(enc$blob) / (1024 * 1024), meta$max_cache_bytes / (1024 * 1024)
     ), call. = FALSE)
-    return(FALSE)
+    ctx$cache$put(key, .make_skip_tombstone("L"))
+    return("tombstone")
+  }
+  if (identical(meta$cache, "auto") && ctx$cas_threshold_ms > 0 && encode_ms >= elapsed_ms) {
+    ctx$stats$misses_skipped_slow_encode <- ctx$stats$misses_skipped_slow_encode + 1L
+    ctx$cache$put(key, .make_skip_tombstone("E"))
+    return("tombstone")
   }
   ctx$cache$put(key, enc$blob)
   ctx$stats$misses_persisted <- ctx$stats$misses_persisted + 1L
   ctx$stats$codecs_used[[key]] <- enc$codec
   if (!(key %in% ctx$used_keys)) ctx$used_keys <- c(ctx$used_keys, key)
-  TRUE
+  "persisted"
 }
 
 .make_step_wrapper <- function(fn, meta) {
@@ -956,6 +995,7 @@ jasp_run_analysis <- function(analysis_fn,
   ctx$stats$misses_persisted <- 0L
   ctx$stats$misses_skipped_fast <- 0L
   ctx$stats$misses_skipped_large <- 0L
+  ctx$stats$misses_skipped_slow_encode <- 0L
   ctx$stats$misses_skipped_unserializable <- 0L
   ctx$stats$misses_never <- 0L
   ctx$stats$codecs_used <- list()
