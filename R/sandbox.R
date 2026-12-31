@@ -13,12 +13,15 @@
 #' @param quiet Logical; when `TRUE`, suppresses standard output via
 #'   `utils::capture.output(..., type = "output")` and messages via `suppressMessages()`
 #'   while returning the evaluated value of `expr` (including `NULL` and visibility).
+#' @param suppress_warnings Logical; when `TRUE`, wraps evaluation in `suppressWarnings()`
+#'   while preserving `NULL`, visibility, caller-frame lexical scoping, and errors.
 #' @return The evaluated value of `expr` (preserving visibility).
 #' @export
 jasp_with_sandbox_guards <- function(expr,
                                      single_core = TRUE,
                                      null_device = TRUE,
-                                     quiet = FALSE) {
+                                     quiet = FALSE,
+                                     suppress_warnings = FALSE) {
   if (isTRUE(single_core)) {
     old_mc <- options(mc.cores = 1L)
     on.exit(options(old_mc), add = TRUE)
@@ -48,7 +51,11 @@ jasp_with_sandbox_guards <- function(expr,
     res_box$visible <- TRUE
     utils::capture.output(
       suppressMessages({
-        vis <- withVisible(force(expr))
+        vis <- if (isTRUE(suppress_warnings)) {
+          suppressWarnings(withVisible(force(expr)))
+        } else {
+          withVisible(force(expr))
+        }
         res_box$value <- vis$value
         res_box$visible <- isTRUE(vis$visible)
       }),
@@ -58,6 +65,10 @@ jasp_with_sandbox_guards <- function(expr,
     return(invisible(res_box$value))
   }
 
-  vis <- withVisible(force(expr))
+  vis <- if (isTRUE(suppress_warnings)) {
+    suppressWarnings(withVisible(force(expr)))
+  } else {
+    withVisible(force(expr))
+  }
   if (isTRUE(vis$visible)) vis$value else invisible(vis$value)
 }

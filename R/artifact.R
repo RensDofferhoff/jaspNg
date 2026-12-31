@@ -77,11 +77,13 @@ jasp_encode_artifact_dataset <- function(obj,
 #' Decode an artifact dataset created by `jasp_encode_artifact_dataset()`.
 #'
 #' Accepts a `jasp_dataset`, `jasp_dataset_view` (environment or list exposing
-#' `to_data_frame()`), or plain `data.frame`. Validates schema, chunk completeness,
-#' format matching, base64 integrity, gzip decompression, and safe unserialization.
+#' `to_data_frame()`, and optionally `display_name()`), or plain `data.frame`.
+#' Normalizes column names via `display_name()` when available so D11-encoded artifact
+#' datasets decode cleanly, then validates schema, chunk completeness, format matching,
+#' base64 integrity, gzip decompression, and safe unserialization.
 #'
-#' @param ds A `jasp_dataset`, `jasp_dataset_view`, list/environment with `to_data_frame()`,
-#'   or `data.frame`.
+#' @param ds A `jasp_dataset`, `jasp_dataset_view`, list/environment with `to_data_frame()`
+#'   (and optional `display_name()`), or `data.frame`.
 #' @param expected_format Optional character scalar (or vector of allowed format strings)
 #'   that `format` must match.
 #' @return A named list `list(object = ..., format = ..., meta = ...)`.
@@ -93,12 +95,44 @@ jasp_decode_artifact_dataset <- function(ds, expected_format = NULL) {
   }
 
   req_cols <- .ARTIFACT_REQUIRED_COLS
+  disp_fn <- NULL
+  normalize_col_name <- function(col_name, fn) {
+    d <- col_name
+    if (is.function(fn)) {
+      res <- tryCatch(fn(col_name), error = function(e) NULL)
+      if (is.character(res) && length(res) == 1L && !is.na(res) && nzchar(res)) {
+        d <- res
+      }
+    }
+    if (is.character(d) && length(d) == 1L && !is.na(d) && startsWith(d, .TOKEN_PREFIX)) {
+      dec <- decode_jasp_token(d)
+      if (!is.null(dec) && nzchar(dec)) d <- dec
+    }
+    d
+  }
+
   if (is.data.frame(ds)) {
     df <- ds
   } else if ((is.environment(ds) || is.list(ds)) && is.function(ds[["to_data_frame"]])) {
+    disp_fn <- tryCatch(ds[["display_name"]], error = function(e) NULL)
+    if (!is.function(disp_fn)) disp_fn <- NULL
+
     ds_cols <- tryCatch(ds[["columns"]], error = function(e) NULL)
-    if (is.function(ds[["select"]]) && is.character(ds_cols) && all(req_cols %in% ds_cols)) {
-      df <- ds$select(req_cols)$to_data_frame()
+    if (is.function(ds[["select"]]) && is.character(ds_cols) && length(ds_cols) > 0L) {
+      if (all(req_cols %in% ds_cols)) {
+        df <- ds$select(req_cols)$to_data_frame()
+      } else if (!is.null(disp_fn)) {
+        ds_disp <- vapply(ds_cols, normalize_col_name, character(1L),
+                          fn = disp_fn, USE.NAMES = FALSE)
+        if (all(req_cols %in% ds_disp)) {
+          sel_cols <- ds_cols[match(req_cols, ds_disp)]
+          df <- ds$select(sel_cols)$to_data_frame()
+        } else {
+          df <- ds$to_data_frame()
+        }
+      } else {
+        df <- ds$to_data_frame()
+      }
     } else {
       df <- ds$to_data_frame()
     }
@@ -110,6 +144,26 @@ jasp_decode_artifact_dataset <- function(ds, expected_format = NULL) {
   if (!is.data.frame(df)) {
     stop("jasp_decode_artifact_dataset: `ds$to_data_frame()` did not return a data.frame.",
          call. = FALSE)
+  }
+
+  if (!is.null(disp_fn) && length(names(df)) > 0L) {
+    norm_names <- vapply(names(df), normalize_col_name, character(1L),
+                         fn = disp_fn, USE.NAMES = FALSE)
+    if (anyDuplicated(norm_names) > 0L) {
+      used <- character(0)
+      for (i in seq_along(norm_names)) {
+        base_nm <- norm_names[i]
+        cand <- base_nm
+        suffix <- 2L
+        while (cand %in% used) {
+          cand <- paste0(base_nm, "_", suffix)
+          suffix <- suffix + 1L
+        }
+        used <- c(used, cand)
+        norm_names[i] <- cand
+      }
+    }
+    names(df) <- norm_names
   }
 
   missing_cols <- setdiff(req_cols, names(df))

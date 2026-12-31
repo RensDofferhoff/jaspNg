@@ -1534,7 +1534,8 @@ jasp_dataset_from_df <- function(df, path, dataset_id = "test-ds", filter_hash =
 #' @param slot Optional character slot name (e.g. `"data"`, `"predictionData"`, `"trainedModel"`).
 #' @param index Optional 1-based fallback index (default `1L`) used only when `fallback_first = TRUE`.
 #' @param fallback_first Logical; defaults to `is.null(slot)` so requesting an absent optional
-#'   named slot returns `NULL` cleanly instead of falling back to the primary dataset.
+#'   named slot returns `NULL` cleanly instead of falling back to the primary dataset
+#'   (including when `datasets` is a bare single `jasp_dataset` or `jasp_dataset_view`).
 #' @return A `jasp_dataset`, `jasp_dataset_view`, or `NULL`.
 #' @export
 jasp_resolve_dataset <- function(datasets,
@@ -1543,6 +1544,9 @@ jasp_resolve_dataset <- function(datasets,
                                  fallback_first = is.null(slot)) {
   if (is.null(datasets)) return(NULL)
   if (inherits(datasets, "jasp_dataset") || inherits(datasets, "jasp_dataset_view")) {
+    if (!is.null(slot) && !isTRUE(fallback_first)) {
+      return(NULL)
+    }
     return(datasets)
   }
   if (!is.list(datasets) || is.data.frame(datasets) || length(datasets) == 0L) {

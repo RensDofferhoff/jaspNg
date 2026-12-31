@@ -130,11 +130,12 @@ test_that("jasp_with_sandbox_guards quiet mode suppresses stdout/messages, handl
   expect_identical(sink.number(), 0L)
 
   # Caller-frame lexical scoping (even with shadowed internal variable names)
-  run_scoped <- function(q_flag) {
+  run_scoped <- function(q_flag, sw_flag = FALSE) {
     expr <- 10
     single_core <- 20
     null_device <- 30
     quiet <- 40
+    suppress_warnings <- 5
     res_box <- 50
     vis <- 60
     val <- jasp_with_sandbox_guards({
@@ -142,17 +143,122 @@ test_that("jasp_with_sandbox_guards quiet mode suppresses stdout/messages, handl
         cat("shadowed stdout\n")
         message("shadowed message")
       }
-      side <- expr + single_core + null_device + quiet + res_box + vis
+      if (sw_flag) {
+        warning("shadowed warning")
+      }
+      side <- expr + single_core + null_device + quiet + suppress_warnings + res_box + vis
       side * 2
-    }, single_core = TRUE, null_device = FALSE, quiet = q_flag)
+    }, single_core = TRUE, null_device = FALSE, quiet = q_flag, suppress_warnings = sw_flag)
     list(val = val, side = side)
   }
-  s_quiet <- run_scoped(TRUE)
-  expect_identical(s_quiet$side, 210)
-  expect_identical(s_quiet$val, 420)
-  s_loud <- run_scoped(FALSE)
-  expect_identical(s_loud$side, 210)
-  expect_identical(s_loud$val, 420)
+  s_quiet <- run_scoped(TRUE, FALSE)
+  expect_identical(s_quiet$side, 215)
+  expect_identical(s_quiet$val, 430)
+  s_loud <- run_scoped(FALSE, FALSE)
+  expect_identical(s_loud$side, 215)
+  expect_identical(s_loud$val, 430)
+  s_sw_loud <- expect_no_warning(run_scoped(FALSE, TRUE))
+  expect_identical(s_sw_loud$side, 215)
+  expect_identical(s_sw_loud$val, 430)
+  s_sw_quiet <- expect_no_warning(run_scoped(TRUE, TRUE))
+  expect_identical(s_sw_quiet$side, 215)
+  expect_identical(s_sw_quiet$val, 430)
+})
+
+test_that("jasp_with_sandbox_guards suppress_warnings suppresses warnings while preserving NULL, visibility, scope, and errors", {
+  # Default suppress_warnings = FALSE lets warnings propagate (both quiet = FALSE and quiet = TRUE)
+  expect_warning(
+    res_w1 <- jasp_with_sandbox_guards({
+      warning("kept warning loud")
+      11L
+    }, null_device = FALSE, quiet = FALSE, suppress_warnings = FALSE),
+    "kept warning loud"
+  )
+  expect_identical(res_w1, 11L)
+
+  expect_warning(
+    res_w2 <- jasp_with_sandbox_guards({
+      cat("muted stdout\n")
+      warning("kept warning quiet")
+      12L
+    }, null_device = FALSE, quiet = TRUE, suppress_warnings = FALSE),
+    "kept warning quiet"
+  )
+  expect_identical(res_w2, 12L)
+
+  # suppress_warnings = TRUE suppresses warnings without suppressing stdout/messages when quiet = FALSE
+  captured_loud <- utils::capture.output(
+    expect_message(
+      res_sw_loud <- expect_no_warning(
+        jasp_with_sandbox_guards({
+          cat("visible stdout\n")
+          message("visible message")
+          warning("suppressed warning loud")
+          list(ok = TRUE)
+        }, null_device = FALSE, quiet = FALSE, suppress_warnings = TRUE)
+      ),
+      "visible message"
+    ),
+    type = "output"
+  )
+  expect_identical(captured_loud, "visible stdout")
+  expect_identical(res_sw_loud, list(ok = TRUE))
+
+  # suppress_warnings = TRUE + quiet = TRUE suppresses stdout, messages, and warnings together
+  captured_all <- utils::capture.output(
+    res_sw_all <- expect_no_message(
+      expect_no_warning(
+        jasp_with_sandbox_guards({
+          cat("hidden stdout\n")
+          message("hidden message")
+          warning("suppressed warning all")
+          list(ok = 2L)
+        }, null_device = FALSE, quiet = TRUE, suppress_warnings = TRUE)
+      )
+    ),
+    type = "output"
+  )
+  expect_identical(captured_all, character(0))
+  expect_identical(res_sw_all, list(ok = 2L))
+
+  # Preserves NULL and visibility for both quiet = FALSE and quiet = TRUE
+  for (q_flag in c(FALSE, TRUE)) {
+    vis_null <- expect_no_warning(withVisible(jasp_with_sandbox_guards({
+      warning("warn before NULL")
+      NULL
+    }, null_device = FALSE, quiet = q_flag, suppress_warnings = TRUE)))
+    expect_null(vis_null$value)
+    expect_true(vis_null$visible)
+
+    vis_inv <- expect_no_warning(withVisible(jasp_with_sandbox_guards({
+      warning("warn before invisible")
+      invisible(77L)
+    }, null_device = FALSE, quiet = q_flag, suppress_warnings = TRUE)))
+    expect_identical(vis_inv$value, 77L)
+    expect_false(vis_inv$visible)
+
+    vis_inv_null <- expect_no_warning(withVisible(jasp_with_sandbox_guards({
+      warning("warn before invisible NULL")
+      invisible(NULL)
+    }, null_device = FALSE, quiet = q_flag, suppress_warnings = TRUE)))
+    expect_null(vis_inv_null$value)
+    expect_false(vis_inv_null$visible)
+
+    # Propagates errors cleanly (and restores mc.cores / sink) even with warnings emitted prior
+    old_mc <- options(mc.cores = 3L)
+    expect_no_warning(
+      expect_error(
+        jasp_with_sandbox_guards({
+          warning("warn before stop")
+          stop("hard error with suppress_warnings")
+        }, single_core = TRUE, null_device = FALSE, quiet = q_flag, suppress_warnings = TRUE),
+        "hard error with suppress_warnings"
+      )
+    )
+    expect_identical(getOption("mc.cores"), 3L)
+    expect_identical(sink.number(), 0L)
+    options(old_mc)
+  }
 })
 
 test_that("jasp_coerce_numeric validates types, ordinal labels, missing vs non-numeric text, Inf, and error modes", {
@@ -399,10 +505,24 @@ test_that("jasp_resolve_dataset unwraps single/multi datasets and respects slot 
   expect_null(jasp_resolve_dataset(list()))
   expect_null(jasp_resolve_dataset(data.frame(x = 1:3)))
 
-  # Direct jasp_dataset or jasp_dataset_view returned verbatim
+  # Direct jasp_dataset or jasp_dataset_view: returned when slot is NULL or fallback_first = TRUE
   expect_identical(jasp_resolve_dataset(ds1), ds1)
   expect_identical(jasp_resolve_dataset(view1), view1)
-  expect_identical(jasp_resolve_dataset(ds1, slot = "data"), ds1)
+  expect_identical(jasp_resolve_dataset(ds1, slot = NULL, fallback_first = FALSE), ds1)
+  expect_identical(jasp_resolve_dataset(view1, slot = NULL, fallback_first = FALSE), view1)
+
+  # Direct jasp_dataset or jasp_dataset_view with named slot MUST return NULL when fallback_first is FALSE
+  # so optional named slots (e.g. predictionData, trainedModel) never accidentally grab the primary dataset
+  expect_null(jasp_resolve_dataset(ds1, slot = "data"))
+  expect_null(jasp_resolve_dataset(ds1, slot = "predictionData"))
+  expect_null(jasp_resolve_dataset(ds1, slot = "trainedModel"))
+  expect_null(jasp_resolve_dataset(view1, slot = "predictionData"))
+  expect_null(jasp_resolve_dataset(view1, slot = "trainedModel"))
+
+  # Explicit fallback_first = TRUE returns the bare dataset/view even when slot is provided
+  expect_identical(jasp_resolve_dataset(ds1, slot = "data", fallback_first = TRUE), ds1)
+  expect_identical(jasp_resolve_dataset(ds1, slot = "predictionData", fallback_first = TRUE), ds1)
+  expect_identical(jasp_resolve_dataset(view1, slot = "trainedModel", fallback_first = TRUE), view1)
 
   # Multi-dataset list resolution
   multi <- list(data = ds1, predictionData = ds2, trainedModel = NULL)
@@ -770,4 +890,81 @@ test_that("jasp_encode_artifact_dataset and jasp_decode_artifact_dataset round-t
   expect_error(jasp_decode_artifact_dataset(bad_meta), "invalid `meta_json`")
 
   expect_error(jasp_decode_artifact_dataset(NULL), "must be a jasp_dataset")
+})
+
+test_that("jasp_decode_artifact_dataset normalizes D11-encoded column names via display_name()", {
+  td <- tempfile("jasp_artifact_d11_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  fit_orig <- stats::lm(mpg ~ wt + hp, data = datasets::mtcars)
+  art_df <- jasp_encode_artifact_dataset(
+    fit_orig,
+    format     = "jasp-lm-d11-v1",
+    meta       = list(modelType = "lm", encoded = TRUE),
+    chunk_size = 128L
+  )
+
+  # 1. D11-encoded jasp_dataset (`kind = "view"` and `kind = "dataset"`)
+  enc_view <- jasp_make_encoded_dataset(art_df, file.path(td, "enc_view"), dataset_id = "art-d11-view", kind = "view")
+  dec_ev <- jasp_decode_artifact_dataset(enc_view$dataset, expected_format = "jasp-lm-d11-v1")
+  expect_identical(dec_ev$format, "jasp-lm-d11-v1")
+  expect_identical(dec_ev$meta$modelType, "lm")
+  expect_equal(stats::coef(dec_ev$object), stats::coef(fit_orig))
+
+  enc_ds <- jasp_make_encoded_dataset(art_df, file.path(td, "enc_ds"), dataset_id = "art-d11-ds", kind = "dataset")
+  dec_ed <- jasp_decode_artifact_dataset(enc_ds$dataset, expected_format = "jasp-lm-d11-v1")
+  expect_equal(stats::coef(dec_ed$object), stats::coef(fit_orig))
+
+  # 2. D11-encoded jasp_dataset_view projected strictly with raw D11 tokens (no plain display aliases in $columns)
+  raw_toks <- unname(enc_view$display_to_token[c("chunk_index", "total_chunks", "format", "meta_json", "payload")])
+  view_tok <- enc_view$dataset$select(raw_toks)
+  expect_true(all(startsWith(view_tok$columns, "jasp_enc_hex_")))
+  expect_true(all(startsWith(names(view_tok$to_data_frame()), "jasp_enc_hex_")))
+  dec_vtok <- jasp_decode_artifact_dataset(view_tok, expected_format = "jasp-lm-d11-v1")
+  expect_identical(dec_vtok$format, "jasp-lm-d11-v1")
+  expect_equal(stats::coef(dec_vtok$object), stats::coef(fit_orig))
+
+  # 3. D11-encoded jasp_dataset_view projected with cast-suffixed physical tokens (jasp_enc_hex_*_end_<measure>)
+  phys_toks <- enc_view$dataset$fingerprints$ordered_fields
+  view_phys <- enc_view$dataset$select(phys_toks)
+  expect_true(all(startsWith(view_phys$columns, "jasp_enc_hex_")))
+  dec_vphys <- jasp_decode_artifact_dataset(view_phys, expected_format = "jasp-lm-d11-v1")
+  expect_equal(stats::coef(dec_vphys$object), stats::coef(fit_orig))
+
+  # 4. D11-encoded jasp_dataset_view with an extra column still projects & decodes cleanly
+  art_extra_df <- art_df
+  art_extra_df$extra_note <- rep.int("unused", nrow(art_df))
+  enc_extra <- jasp_make_encoded_dataset(art_extra_df, file.path(td, "enc_extra"), dataset_id = "art-d11-extra", kind = "view")
+  view_extra <- enc_extra$dataset$select(unname(enc_extra$display_to_token))
+  dec_extra <- jasp_decode_artifact_dataset(view_extra, expected_format = "jasp-lm-d11-v1")
+  expect_equal(stats::coef(dec_extra$object), stats::coef(fit_orig))
+
+  # 5. Missing required column on D11-encoded view reports only the normalized missing column
+  view_missing_payload <- enc_view$dataset$select(unname(enc_view$display_to_token[c("chunk_index", "total_chunks", "format", "meta_json")]))
+  expect_error(
+    jasp_decode_artifact_dataset(view_missing_payload),
+    "missing required column\\(s\\): payload\\."
+  )
+
+  # 6. Custom wrapper with to_data_frame() + display_name() (no select/columns) using D11 and opaque physical names
+  df_d11_names <- art_df
+  names(df_d11_names) <- unname(enc_view$display_to_token[names(art_df)])
+  tok_to_disp <- stats::setNames(names(enc_view$display_to_token), unname(enc_view$display_to_token))
+  wrapper_d11 <- list(
+    to_data_frame = function() df_d11_names,
+    display_name  = function(col) if (col %in% names(tok_to_disp)) tok_to_disp[[col]] else col
+  )
+  dec_wrap_d11 <- jasp_decode_artifact_dataset(wrapper_d11, expected_format = "jasp-lm-d11-v1")
+  expect_equal(stats::coef(dec_wrap_d11$object), stats::coef(fit_orig))
+
+  opaque_map <- c(c0 = "chunk_index", c1 = "total_chunks", c2 = "format", c3 = "meta_json", c4 = "payload")
+  df_opaque <- art_df
+  names(df_opaque) <- names(opaque_map)
+  wrapper_opaque <- list(
+    to_data_frame = function() df_opaque,
+    display_name  = function(col) if (col %in% names(opaque_map)) opaque_map[[col]] else col
+  )
+  dec_wrap_opaque <- jasp_decode_artifact_dataset(wrapper_opaque, expected_format = "jasp-lm-d11-v1")
+  expect_equal(stats::coef(dec_wrap_opaque$object), stats::coef(fit_orig))
 })
