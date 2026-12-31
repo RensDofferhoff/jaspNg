@@ -290,7 +290,7 @@ jasp_test_dataset <- function(df, dest_dir, dataset_id = "test-ds",
     tbl <- do.call(arrow::arrow_table, c(blob_arrays, list(schema = sch)))
     arrow::write_feather(tbl, blob_path, compression = "lz4")
   } else {
-    arrow::write_feather(arrow::arrow_table(), blob_path, compression = "lz4")
+    arrow::write_feather(arrow::arrow_table(schema = arrow::schema()), blob_path, compression = "lz4")
   }
 
   manifest <- list(

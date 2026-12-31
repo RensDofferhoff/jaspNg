@@ -727,7 +727,7 @@ jasp_safe_lookup <- function(map, key, default = key) {
 .read_blobs_arrow <- function(col_specs) {
   # col_specs: list of list(path=, blob_col=, out_name=)
   n <- length(col_specs)
-  if (n == 0L) return(arrow::arrow_table())
+  if (n == 0L) return(arrow::arrow_table(schema = arrow::schema()))
 
   paths <- vapply(col_specs, function(s) s$path, character(1L))
   out_cols <- vector("list", n)
@@ -1070,7 +1070,11 @@ jasp_safe_lookup <- function(map, key, default = key) {
   }
 
   if (is.null(phys_hashes) || is.null(row_h)) {
-    tbl <- reader$read_table()
+    tbl <- if (identical(as.integer(reader$num_record_batches), 0L)) {
+      arrow::arrow_table(schema = sch)
+    } else {
+      reader$read_table()
+    }
     num_rows <- as.integer(tbl$num_rows)
     phys_hashes <- list()
     for (i in seq_along(fnames)) {
@@ -1294,7 +1298,7 @@ jasp_safe_lookup <- function(map, key, default = key) {
     if (isTRUE(include_row_id)) {
       return(arrow::arrow_table("__row_id" = arrow::Array$create(seq.int(0L, length.out = nr), type = arrow::int32())))
     }
-    return(arrow::arrow_table())
+    return(arrow::arrow_table(schema = arrow::schema()))
   }
   tbl <- .read_feather_cols(path, sel_cols)
   final_names <- if (has_emb_br) c("__row_id", out_names) else out_names
