@@ -1526,3 +1526,54 @@ jasp_dataset_from_df <- function(df, path, dataset_id = "test-ds", filter_hash =
   arrow::write_feather(df, path, compression = "lz4")
   jasp_dataset(path, dataset_id = dataset_id, filter_hash = filter_hash)
 }
+
+#' Uniformly resolve a `jasp_dataset` or `jasp_dataset_view` from single- or multi-dataset inputs.
+#'
+#' @param datasets A `jasp_dataset`, `jasp_dataset_view`, named/unnamed list of datasets
+#'   (as passed to `input_mode = "multi"` analyses), or `NULL`.
+#' @param slot Optional character slot name (e.g. `"data"`, `"predictionData"`, `"trainedModel"`).
+#' @param index Optional 1-based fallback index (default `1L`) used only when `fallback_first = TRUE`.
+#' @param fallback_first Logical; defaults to `is.null(slot)` so requesting an absent optional
+#'   named slot returns `NULL` cleanly instead of falling back to the primary dataset.
+#' @return A `jasp_dataset`, `jasp_dataset_view`, or `NULL`.
+#' @export
+jasp_resolve_dataset <- function(datasets,
+                                 slot = NULL,
+                                 index = 1L,
+                                 fallback_first = is.null(slot)) {
+  if (is.null(datasets)) return(NULL)
+  if (inherits(datasets, "jasp_dataset") || inherits(datasets, "jasp_dataset_view")) {
+    return(datasets)
+  }
+  if (!is.list(datasets) || is.data.frame(datasets) || length(datasets) == 0L) {
+    return(NULL)
+  }
+
+  is_ds <- function(x) {
+    !is.null(x) && (inherits(x, "jasp_dataset") || inherits(x, "jasp_dataset_view"))
+  }
+
+  if (!is.null(slot)) {
+    slot_s <- if (length(slot) > 0L && !is.na(slot[1L])) as.character(slot)[1L] else ""
+    if (nzchar(slot_s)) {
+      nms <- names(datasets)
+      if (!is.null(nms) && (slot_s %in% nms)) {
+        cand <- datasets[[slot_s]]
+        if (is_ds(cand)) return(cand)
+      }
+    }
+    if (!isTRUE(fallback_first)) return(NULL)
+  }
+
+  if (!isTRUE(fallback_first) || is.null(index) || length(index) == 0L || is.na(index[1L])) {
+    return(NULL)
+  }
+  idx_num <- suppressWarnings(as.numeric(index)[1L])
+  if (is.na(idx_num) || !is.finite(idx_num) || idx_num != trunc(idx_num)) {
+    return(NULL)
+  }
+  idx <- as.integer(idx_num)
+  if (idx < 1L || idx > length(datasets)) return(NULL)
+  cand <- datasets[[idx]]
+  if (is_ds(cand)) cand else NULL
+}

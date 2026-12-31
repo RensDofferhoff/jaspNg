@@ -9,6 +9,7 @@ export(jasp_blake3_chunks)
 export(jasp_sexp_addr)
 export(jasp_has_externalptr)
 export(jasp_with_seed)
+export(jasp_with_sandbox_guards)
 export(jasp_strip_srcref)
 export(jasp_strip_model_env)
 
@@ -17,8 +18,10 @@ export(jasp_backtick)
 export(jasp_alias_map)
 export(jasp_rename_to_safe)
 export(jasp_decode_aliases)
+export(jasp_decode_model_term)
 export(jasp_safe_formula)
 export(jasp_to_numeric)
+export(jasp_coerce_numeric)
 export(jasp_to_factor)
 export(jasp_with_optional_seed)
 
@@ -33,6 +36,11 @@ export(jasp_safe_lookup)
 export(jasp_dataset)
 export(jasp_dataset_view)
 export(jasp_dataset_from_df)
+export(jasp_resolve_dataset)
+
+# Artifact dataset serialization
+export(jasp_encode_artifact_dataset)
+export(jasp_decode_artifact_dataset)
 
 # Typed options & QML wire normalization
 export(jasp_options)
@@ -100,6 +108,11 @@ export(jasp_column)
 export(jasp_format_spec_from_meta)
 export(jasp_footnote)
 export(jasp_make_footnotes)
+export(jasp_cell_num)
+export(jasp_cell_int)
+export(jasp_cell_str)
+export(jasp_df_to_rows)
+export(jasp_emit_output_column)
 export(jasp_to_json)
 
 # Time axis & calendar stepping

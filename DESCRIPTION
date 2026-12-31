@@ -11,6 +11,7 @@ License: GPL (>= 2)
 Encoding: UTF-8
 Imports:
     arrow,
+    grDevices,
     jsonlite,
     nanonext,
     qs2,

@@ -206,6 +206,306 @@ jasp_decode_aliases <- function(text, alias_map, data = NULL) {
   out
 }
 
+#' Decode CRAN model term and coefficient names back to clean human-readable labels.
+#'
+#' Extends `jasp_decode_aliases()` to handle interaction terms (`v1:v2`), formula
+#' wrappers (`strata(v1)`, `I(v1^2)`, `poly(v1, 2)`), backtick-quoted aliases, and
+#' CRAN factor-level coefficient names (`v1LevelA` -> `"<display name> (LevelA)"`)
+#' without corrupting longer aliases (`v10Level`) or leaking D11 `jasp_enc_hex_*_end`
+#' tokens.
+#'
+#' @param term Character vector (or scalar), `NA`, or `NULL`.
+#' @param alias_map Optional result of `jasp_alias_map()` (or a named `to_orig` vector).
+#' @param data Optional `jasp_dataset`, `jasp_dataset_view`, lookup function, or named
+#'   vector/list used to resolve column tokens to display names.
+#' @param sep Separator used to rejoin interaction components (default `":"`).
+#' @export
+jasp_decode_model_term <- function(term, alias_map = NULL, data = NULL, sep = ":") {
+  if (is.null(term)) return(NULL)
+  if (is.logical(term) && all(is.na(term))) return(as.character(term))
+  if (!is.character(term)) term <- as.character(term)
+  if (length(term) == 0L) return(term)
+
+  sep_str <- if (is.null(sep) || length(sep) == 0L || is.na(sep[1L])) ":" else as.character(sep)[1L]
+
+  d11_pat <- "jasp_enc_hex_(?:[0-9a-f]{2})+_end(?:_(?:scale|nominal|ordinal|unstructured))?"
+
+  resolve_display <- function(orig) {
+    if (is.na(orig) || !nzchar(orig)) return("")
+    d <- if (!is.null(data)) {
+      if ((is.environment(data) || is.list(data)) && is.function(data[["display_name"]])) {
+        tryCatch(data$display_name(orig), error = function(e) orig)
+      } else if (is.function(data)) {
+        tryCatch(data(orig), error = function(e) orig)
+      } else if (is.character(data) || is.list(data)) {
+        jasp_safe_lookup(data, orig, default = orig)
+      } else {
+        orig
+      }
+    } else {
+      jasp_decode(orig)
+    }
+    res <- if (is.null(d) || length(d) == 0L || is.na(d[1L])) orig else as.character(d)[1L]
+    if (startsWith(res, .TOKEN_PREFIX)) {
+      dec <- decode_jasp_token(res)
+      if (!is.null(dec) && nzchar(dec)) res <- dec
+    }
+    res
+  }
+
+  decode_d11_in_text <- function(s) {
+    if (is.na(s) || !nzchar(s) || !grepl(.TOKEN_PREFIX, s, fixed = TRUE)) return(s)
+    bt_d11_pat <- paste0("(?:`", d11_pat, "`|", d11_pat, ")")
+    m <- gregexpr(bt_d11_pat, s, perl = TRUE)[[1L]]
+    if (length(m) == 1L && m[1L] == -1L) return(s)
+    lens <- attr(m, "match.length")
+    matches <- regmatches(s, list(m))[[1L]]
+    out <- character(2L * length(m) + 1L)
+    pos <- 1L
+    k <- 1L
+    for (i in seq_along(m)) {
+      start_i <- m[i]
+      if (start_i > pos) {
+        out[k] <- substr(s, pos, start_i - 1L)
+        k <- k + 1L
+      }
+      tok <- matches[i]
+      if (nchar(tok) >= 2L && startsWith(tok, "`") && endsWith(tok, "`")) {
+        tok <- substr(tok, 2L, nchar(tok) - 1L)
+      }
+      out[k] <- resolve_display(tok)
+      k <- k + 1L
+      pos <- start_i + lens[i]
+    }
+    if (pos <= nchar(s)) out[k] <- substr(s, pos, nchar(s))
+    paste0(out, collapse = "")
+  }
+
+  get_known_levels <- function(orig) {
+    if (is.null(data)) return(NULL)
+    fp <- if (inherits(data, "jasp_dataset")) {
+      data$fingerprints
+    } else if (inherits(data, "jasp_dataset_view")) {
+      data$.fingerprints
+    } else {
+      NULL
+    }
+    if (is.null(fp) || !is.function(fp$column_levels)) return(NULL)
+    tryCatch(fp$column_levels(orig), error = function(e) NULL)
+  }
+
+  to_orig <- if (is.list(alias_map)) alias_map[["to_orig"]] else alias_map
+  has_map <- is.character(to_orig) && length(to_orig) > 0L && !is.null(names(to_orig))
+
+  keys <- character(0)
+  origs <- character(0)
+  targets <- character(0)
+  repl_env <- new.env(hash = TRUE, parent = emptyenv())
+  orig_env <- new.env(hash = TRUE, parent = emptyenv())
+  boundary_pat <- NULL
+
+  if (has_map) {
+    raw_keys <- names(to_orig)
+    valid <- !is.na(raw_keys) & nzchar(raw_keys)
+    if (any(valid)) {
+      keys <- raw_keys[valid]
+      origs <- unname(as.character(to_orig[valid]))
+      dup <- duplicated(keys)
+      if (any(dup)) {
+        keys <- keys[!dup]
+        origs <- origs[!dup]
+      }
+      ord <- order(nchar(keys), decreasing = TRUE)
+      keys <- keys[ord]
+      origs <- origs[ord]
+      targets <- vapply(origs, resolve_display, character(1L), USE.NAMES = FALSE)
+      for (i in seq_along(keys)) {
+        assign(keys[i], targets[i], envir = repl_env)
+        assign(keys[i], origs[i], envir = orig_env)
+      }
+      parts <- vapply(keys, function(k) {
+        esc <- .escape_regex(k)
+        bt_or_plain <- paste0("(?:`", esc, "`|", esc, ")")
+        if (startsWith(k, ".")) {
+          paste0("(?<![A-Za-z0-9_.])", bt_or_plain, "(?![A-Za-z0-9_])")
+        } else {
+          paste0("(?<![A-Za-z0-9_])", bt_or_plain, "(?![A-Za-z0-9_])")
+        }
+      }, character(1L), USE.NAMES = FALSE)
+      boundary_pat <- paste0("(?:", paste(parts, collapse = "|"), ")")
+    }
+  }
+
+  decode_boundary <- function(s) {
+    if (is.na(s) || !nzchar(s)) return(s)
+    res <- s
+    if (!is.null(boundary_pat)) {
+      m <- gregexpr(boundary_pat, res, perl = TRUE)[[1L]]
+      if (!(length(m) == 1L && m[1L] == -1L)) {
+        lens <- attr(m, "match.length")
+        matches <- regmatches(res, list(m))[[1L]]
+        out <- character(2L * length(m) + 1L)
+        pos <- 1L
+        k <- 1L
+        for (i in seq_along(m)) {
+          start_i <- m[i]
+          if (start_i > pos) {
+            out[k] <- substr(res, pos, start_i - 1L)
+            k <- k + 1L
+          }
+          tok <- matches[i]
+          clean_tok <- if (nchar(tok) >= 2L && startsWith(tok, "`") && endsWith(tok, "`")) {
+            substr(tok, 2L, nchar(tok) - 1L)
+          } else {
+            tok
+          }
+          out[k] <- get0(clean_tok, envir = repl_env, inherits = FALSE, ifnotfound = tok)
+          k <- k + 1L
+          pos <- start_i + lens[i]
+        }
+        if (pos <= nchar(res)) out[k] <- substr(res, pos, nchar(res))
+        res <- paste0(out, collapse = "")
+      }
+    }
+    decode_d11_in_text(res)
+  }
+
+  split_top_level_colon <- function(s) {
+    if (!grepl(":", s, fixed = TRUE)) return(s)
+    chars <- strsplit(s, "", fixed = TRUE)[[1L]]
+    n <- length(chars)
+    depth <- 0L
+    in_bt <- FALSE
+    parts <- character(0)
+    start <- 1L
+    for (i in seq_len(n)) {
+      ch <- chars[i]
+      if (ch == "`") {
+        in_bt <- !in_bt
+      } else if (!in_bt) {
+        if (ch == "(" || ch == "[" || ch == "{") {
+          depth <- depth + 1L
+        } else if (ch == ")" || ch == "]" || ch == "}") {
+          if (depth > 0L) depth <- depth - 1L
+        } else if (ch == ":" && depth == 0L) {
+          parts <- c(parts, substr(s, start, i - 1L))
+          start <- i + 1L
+        }
+      }
+    }
+    c(parts, substr(s, start, n))
+  }
+
+  is_level_suffix_allowed <- function(key, rest, backticked = FALSE) {
+    if (!nzchar(rest)) return(FALSE)
+    if (isTRUE(backticked)) {
+      # Backtick explicitly delimits the alias; reject only leading whitespace or formula operators.
+      return(!grepl("^[\\s+~*/|=<>,:()^]", rest, perl = TRUE))
+    }
+    if (grepl("^[A-Za-z<>\\[]", rest, perl = TRUE) ||
+        grepl("^[^\\x00-\\x7F]", rest, perl = TRUE) ||
+        grepl("^\\([^)]*\\]$", rest, perl = TRUE)) {
+      return(TRUE)
+    }
+    if (grepl("^[0-9]", rest, perl = TRUE)) {
+      if (!grepl("[0-9]$", key, perl = TRUE)) {
+        return(TRUE)
+      }
+      orig <- get0(key, envir = orig_env, inherits = FALSE, ifnotfound = NULL)
+      if (!is.null(orig)) {
+        lvls <- get_known_levels(orig)
+        if (!is.null(lvls) && (rest %in% lvls)) return(TRUE)
+      }
+      return(FALSE)
+    }
+    FALSE
+  }
+
+  decode_component <- function(comp) {
+    if (is.na(comp) || !nzchar(comp)) return(comp)
+
+    # 1. Exact alias match (plain or backtick-wrapped)
+    if (length(keys) > 0L) {
+      exact <- get0(comp, envir = repl_env, inherits = FALSE, ifnotfound = NULL)
+      if (!is.null(exact)) return(exact)
+
+      if (startsWith(comp, "`")) {
+        bt_m <- regexec("^`([^`]+)`(.*)$", comp, perl = TRUE)
+        bt_reg <- regmatches(comp, bt_m)[[1L]]
+        if (length(bt_reg) == 3L) {
+          inner_key <- bt_reg[2L]
+          rest <- bt_reg[3L]
+          hit <- get0(inner_key, envir = repl_env, inherits = FALSE, ifnotfound = NULL)
+          if (!is.null(hit)) {
+            if (!nzchar(rest)) return(hit)
+            if (is_level_suffix_allowed(inner_key, rest, backticked = TRUE)) {
+              return(paste0(hit, " (", decode_d11_in_text(rest), ")"))
+            }
+          } else if (!nzchar(rest)) {
+            # Whole component wrapped in backticks (e.g. `` `v1High Risk` ``)
+            for (k in keys) {
+              if (startsWith(inner_key, k)) {
+                sub_rest <- substring(inner_key, nchar(k) + 1L)
+                if (is_level_suffix_allowed(k, sub_rest, backticked = FALSE)) {
+                  disp <- get0(k, envir = repl_env, inherits = FALSE, ifnotfound = k)
+                  return(paste0(disp, " (", decode_d11_in_text(sub_rest), ")"))
+                }
+                break
+              }
+            }
+          }
+        }
+      }
+
+      # 2. CRAN factor-level coefficient prefix match (longest key first)
+      for (k in keys) {
+        if (startsWith(comp, k)) {
+          rest <- substring(comp, nchar(k) + 1L)
+          if (is_level_suffix_allowed(k, rest, backticked = FALSE)) {
+            disp <- get0(k, envir = repl_env, inherits = FALSE, ifnotfound = k)
+            return(paste0(disp, " (", decode_d11_in_text(rest), ")"))
+          }
+          break
+        }
+      }
+    }
+
+    # 3. Direct D11 token or D11 factor-level coefficient (when unaliased)
+    if (grepl(.TOKEN_PREFIX, comp, fixed = TRUE)) {
+      d11_m <- regexec(paste0("^`?(", d11_pat, ")`?(.*)$"), comp, perl = TRUE)
+      d11_reg <- regmatches(comp, d11_m)[[1L]]
+      if (length(d11_reg) == 3L) {
+        tok <- d11_reg[2L]
+        rest <- d11_reg[3L]
+        disp <- resolve_display(tok)
+        if (!nzchar(rest)) return(disp)
+        if (grepl("^[A-Za-z0-9<>\\[]", rest, perl = TRUE) ||
+            grepl("^[^\\x00-\\x7F]", rest, perl = TRUE) ||
+            grepl("^\\([^)]*\\]$", rest, perl = TRUE)) {
+          return(paste0(disp, " (", decode_d11_in_text(rest), ")"))
+        }
+      }
+    }
+
+    # 4. Formula wrappers, ordered contrasts (.L/.Q/.C/^4), equations, and general text
+    decode_boundary(comp)
+  }
+
+  decode_one_term <- function(s) {
+    if (is.na(s) || !nzchar(s)) return(s)
+    parts <- split_top_level_colon(s)
+    decoded_parts <- vapply(parts, decode_component, character(1L), USE.NAMES = FALSE)
+    paste(decoded_parts, collapse = sep_str)
+  }
+
+  out <- term
+  non_na <- !is.na(term) & nzchar(term)
+  if (any(non_na)) {
+    out[non_na] <- vapply(term[non_na], decode_one_term, character(1L), USE.NAMES = FALSE)
+  }
+  out
+}
+
 #' Build an R `formula` cleanly bound to `env` using safe aliases and backticks.
 #'
 #' Accepts `rhs_terms` as a character vector (e.g., `c("A", "B:C")`), a list of term
@@ -361,6 +661,116 @@ jasp_to_numeric <- function(x) {
     return(as.numeric(x))
   }
   suppressWarnings(as.numeric(x))
+}
+
+#' Strictly coerce a vector to numeric with structured validation and missing/infinite controls.
+#'
+#' Built on `jasp_to_numeric()` so numeric, integer, `integer64`, logical, factor/ordered,
+#' character, `Date`, `POSIXt`, and `difftime` inputs are handled consistently.
+#' Distinguishes true missing entries (`NA`, `""`, `"NA"`, `"NaN"` after `trimws()`) from
+#' invalid non-numeric text (e.g. `"abc"`).
+#'
+#' @param x Input vector to coerce.
+#' @param label Human-readable variable label included in error messages.
+#' @param allow_ordinal_labels Logical; if `FALSE`, rejects `factor`/`ordered` and
+#'   `character` inputs.
+#' @param allow_na Logical; if `FALSE`, rejects missing (`NA`/`NaN`) values.
+#' @param allow_inf Logical; if `FALSE`, rejects infinite (`Inf`/`-Inf`) values.
+#' @param error_mode `"validation_error"` (raises `jasp_validation_error()` on failure,
+#'   returns numeric vector on success) or `"list"` (returns
+#'   `list(ok, value, error, has_missing)`).
+#' @param option Optional option name forwarded to `jasp_validation_error(..., option = option)`.
+#' @export
+jasp_coerce_numeric <- function(x,
+                                label = "Variable",
+                                allow_ordinal_labels = TRUE,
+                                allow_na = TRUE,
+                                allow_inf = FALSE,
+                                error_mode = c("validation_error", "list"),
+                                option = NULL) {
+  error_mode <- match.arg(error_mode)
+  lbl <- if (is.null(label) || length(label) == 0L || is.na(label[1L]) ||
+             !nzchar(trimws(as.character(label)[1L]))) {
+    "Variable"
+  } else {
+    jasp_decode(as.character(label)[1L])
+  }
+
+  fail <- function(msg, has_missing = FALSE) {
+    if (identical(error_mode, "validation_error")) {
+      jasp_validation_error(msg, option = option)
+    }
+    list(ok = FALSE, value = NULL, error = msg, has_missing = isTRUE(has_missing))
+  }
+
+  succeed <- function(val, has_missing = FALSE) {
+    if (identical(error_mode, "validation_error")) {
+      return(val)
+    }
+    list(ok = TRUE, value = val, error = NULL, has_missing = isTRUE(has_missing))
+  }
+
+  if (is.null(x)) {
+    return(succeed(numeric(0), has_missing = FALSE))
+  }
+
+  if (is.list(x) && !inherits(x, "POSIXlt")) {
+    return(fail(sprintf("Variable '%s' must be a vector coercible to numeric.", lbl)))
+  }
+
+  is_text_like <- is.factor(x) || is.character(x)
+  if (!isTRUE(allow_ordinal_labels) && is_text_like) {
+    return(fail(sprintf(
+      "Variable '%s' must be numeric (categorical/text values are not allowed).",
+      lbl
+    )))
+  }
+
+  if (length(x) == 0L) {
+    return(succeed(numeric(0), has_missing = FALSE))
+  }
+
+  v <- tryCatch(
+    jasp_to_numeric(x),
+    error = function(e) NULL
+  )
+  if (is.null(v) || !is.numeric(v) || length(v) != length(x)) {
+    return(fail(sprintf("Variable '%s' could not be coerced to numeric.", lbl)))
+  }
+
+  if (is_text_like) {
+    raw_chr <- if (is.factor(x)) as.character(x) else x
+    trimmed <- trimws(raw_chr)
+    is_true_missing <- is.na(raw_chr) | !nzchar(trimmed) | (trimmed %in% c("NA", "NaN"))
+    invalid_mask <- !is_true_missing & is.na(v)
+    if (any(invalid_mask)) {
+      bad_examples <- unique(trimmed[invalid_mask])
+      shown <- paste(sprintf("'%s'", utils::head(bad_examples, 3L)), collapse = ", ")
+      return(fail(
+        sprintf("Variable '%s' contains non-numeric value(s) (%s).", lbl, shown),
+        has_missing = any(is_true_missing)
+      ))
+    }
+  }
+
+  has_missing <- any(is.na(v))
+  has_inf <- any(!is.finite(v) & !is.na(v))
+
+  if (!isTRUE(allow_na) && has_missing) {
+    return(fail(
+      sprintf("Variable '%s' contains missing values.", lbl),
+      has_missing = TRUE
+    ))
+  }
+
+  if (!isTRUE(allow_inf) && has_inf) {
+    return(fail(
+      sprintf("Variable '%s' contains infinite values (Inf/-Inf).", lbl),
+      has_missing = has_missing
+    ))
+  }
+
+  succeed(as.double(v), has_missing = has_missing)
 }
 
 #' Coerce a vector to a `factor` while preserving canonical `jasp_factor_levels(x)` order.

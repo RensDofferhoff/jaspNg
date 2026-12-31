@@ -138,12 +138,128 @@ ARROW_SIDECAR_MIN_ROWS <- 3000L
     row_obj <- vector("list", length(cols))
     names(row_obj) <- cols
     for (c_idx in seq_along(cols)) {
-      v <- .normalize_cell(col_lists[[c_idx]][r])
+      col_c <- col_lists[[c_idx]]
+      elem <- if (is.list(col_c)) col_c[[r]] else col_c[r]
+      v <- .normalize_cell(elem)
       if (is.null(v)) row_obj[c_idx] <- list(NULL) else row_obj[[c_idx]] <- v
     }
     recs[[r]] <- row_obj
   }
   I(recs)
+}
+
+#' Sanitize a numeric table cell (scalar or vector) with explicit `NaN` / `±Inf` controls.
+#'
+#' For scalar or empty inputs (`NULL`, length 0, length 1): converts `NULL`, empty,
+#' non-`NaN` `NA`, and disallowed `NaN`/`±Inf` to `NULL` (blank JSON cell), while
+#' preserving allowed `NaN` and `±Inf` so `report$table()` / `.normalize_cell()` emits
+#' `"NaN"`, `"Inf"`, and `"-Inf"`.
+#' For multi-element vectors (`length(x) > 1L`): returns a `double` vector of the same
+#' length where disallowed `NaN`/`±Inf` are converted to non-`NaN` `NA_real_` (which
+#' `jasp_df_to_rows()` and `report$table(rows = df)` render as `NULL` blank cells).
+#' @export
+jasp_cell_num <- function(x, allow_nan = TRUE, allow_inf = TRUE) {
+  if (is.null(x) || length(x) == 0L) return(NULL)
+  if (is.list(x)) {
+    if (length(x) == 1L) {
+      return(jasp_cell_num(x[[1L]], allow_nan = allow_nan, allow_inf = allow_inf))
+    }
+    v <- vapply(x, function(el) {
+      if (is.null(el) || length(el) == 0L) return(NA_real_)
+      num <- jasp_to_numeric(el)
+      if (length(num) == 0L) NA_real_ else as.double(num[1L])
+    }, double(1L), USE.NAMES = FALSE)
+  } else {
+    v <- as.double(jasp_to_numeric(x))
+  }
+
+  if (length(v) == 0L) return(NULL)
+  if (length(v) == 1L) {
+    if (is.nan(v)) return(if (isTRUE(allow_nan)) NaN else NULL)
+    if (is.na(v)) return(NULL)
+    if (is.infinite(v)) return(if (isTRUE(allow_inf)) v else NULL)
+    return(v)
+  }
+
+  if (!isTRUE(allow_nan)) {
+    v[is.nan(v)] <- NA_real_
+  }
+  if (!isTRUE(allow_inf)) {
+    v[is.infinite(v)] <- NA_real_
+  }
+  v
+}
+
+#' Sanitize an integer table cell (scalar or vector) to a finite rounded integer or `NULL`.
+#'
+#' Scalar/empty inputs return an `integer(1L)` or `NULL` (on `NULL`, empty, `NA`, `NaN`,
+#' `±Inf`, non-numeric text, or 32-bit integer overflow). Multi-element vectors return an
+#' `integer` vector with `NA_integer_` for non-finite/out-of-range entries.
+#' @export
+jasp_cell_int <- function(x) {
+  if (is.null(x) || length(x) == 0L) return(NULL)
+  if (is.list(x)) {
+    if (length(x) == 1L) return(jasp_cell_int(x[[1L]]))
+    v <- vapply(x, function(el) {
+      if (is.null(el) || length(el) == 0L) return(NA_real_)
+      num <- jasp_to_numeric(el)
+      if (length(num) == 0L) NA_real_ else as.double(num[1L])
+    }, double(1L), USE.NAMES = FALSE)
+  } else {
+    v <- as.double(jasp_to_numeric(x))
+  }
+
+  if (length(v) == 0L) return(NULL)
+  if (length(v) == 1L) {
+    if (is.na(v) || !is.finite(v)) return(NULL)
+    r <- round(v)
+    if (abs(r) > .Machine$integer.max) return(NULL)
+    return(as.integer(r))
+  }
+
+  out <- rep.int(NA_integer_, length(v))
+  ok <- !is.na(v) & is.finite(v)
+  if (any(ok)) {
+    r <- round(v[ok])
+    in_range <- abs(r) <= .Machine$integer.max
+    idx_ok <- which(ok)[in_range]
+    if (length(idx_ok) > 0L) {
+      out[idx_ok] <- as.integer(r[in_range])
+    }
+  }
+  out
+}
+
+#' Sanitize a string table cell to a clean scalar character string or `default`.
+#'
+#' Returns `default` on `NULL`, empty inputs, `NA`/`NaN`, empty string `""`, or
+#' whitespace-only strings. Preserves factor labels via `as.character()`.
+#' @export
+jasp_cell_str <- function(x, default = NULL) {
+  if (is.null(x) || length(x) == 0L) return(default)
+  if (is.list(x)) {
+    return(jasp_cell_str(x[[1L]], default = default))
+  }
+  val <- x[1L]
+  if (is.factor(val)) val <- as.character(val)
+  if (is.na(val)) return(default)
+  s <- as.character(val)[1L]
+  if (is.na(s) || !nzchar(trimws(s))) return(default)
+  s
+}
+
+#' Convert a `data.frame` into a clean list of table row records matching `report$table()`.
+#'
+#' Applies `.normalize_cell()` elementwise (converting `NA` to `NULL`, `NaN`/`±Inf` to
+#' IEEE sentinel strings, factors to strings, and temporal columns to ISO-8601) and wraps
+#' the row list in `I()` for guaranteed JSON array serialization.
+#' @export
+jasp_df_to_rows <- function(df) {
+  if (is.null(df)) return(I(list()))
+  if (!is.data.frame(df)) {
+    stop("jasp_df_to_rows: `df` must be a data.frame (or NULL).", call. = FALSE)
+  }
+  .df_to_records(df)
 }
 
 #' Serialize any JASP `ResultDocument` or wire envelope to strict RFC 8259 JSON
@@ -1449,4 +1565,132 @@ jasp_report <- function(output_dir = NULL) {
 
   class(rep) <- "jasp_report"
   rep
+}
+
+#' Sanitize name/prefix, verify length alignment, and emit a declarative output column.
+#'
+#' Convenience wrapper around `report$output_column()` that decodes `prefix`, `name`,
+#' and `description` via `jasp_decode()` (and `target$decode_text()` when available),
+#' joins an optional `prefix` cleanly without duplicating separators, validates length
+#' alignment against `row_ids` or `target` row count, and emits `report$output_column()`.
+#'
+#' @param report A `jasp_report()` builder.
+#' @param target Target `jasp_dataset`, `jasp_dataset_view`, multi-dataset list, dataset ID
+#'   string, or `NULL` (resolved from active context).
+#' @param key Non-empty output key string.
+#' @param name Column display name (decoded via `jasp_decode()`).
+#' @param values Vector, factor, or Arrow Array of column values.
+#' @param row_ids Optional integer vector of 0-based `__row_id` indices for sparse/filtered outputs.
+#' @param column_type Optional measure type (`"scale"`, `"ordinal"`, or `"nominal"`).
+#' @param description Optional human-readable column description.
+#' @param prefix Optional column name prefix prepended cleanly to `name`.
+#' @param ... Additional arguments forwarded to `report$output_column()`.
+#' @export
+jasp_emit_output_column <- function(report,
+                                    target,
+                                    key,
+                                    name,
+                                    values,
+                                    row_ids = NULL,
+                                    column_type = NULL,
+                                    description = NULL,
+                                    prefix = NULL,
+                                    ...) {
+  if (is.null(report) || !inherits(report, "jasp_report") || !is.function(report$output_column)) {
+    stop("jasp_emit_output_column: `report` must be a `jasp_report()` object.", call. = FALSE)
+  }
+  if (!is.character(key) || length(key) != 1L || is.na(key) || !nzchar(trimws(key))) {
+    stop("jasp_emit_output_column: `key` must be a non-empty character scalar.", call. = FALSE)
+  }
+  if (is.null(values)) {
+    stop(sprintf("jasp_emit_output_column('%s'): `values` must not be NULL.", key), call. = FALSE)
+  }
+
+  eff_target <- target
+  if (is.list(eff_target) && !is.data.frame(eff_target) &&
+      !inherits(eff_target, "jasp_dataset") && !inherits(eff_target, "jasp_dataset_view")) {
+    eff_target <- jasp_resolve_dataset(eff_target)
+  }
+
+  decode_str <- function(s) {
+    s <- jasp_decode(s)
+    if ((inherits(eff_target, "jasp_dataset") || inherits(eff_target, "jasp_dataset_view")) &&
+        is.function(eff_target$decode_text) && grepl(.TOKEN_PREFIX, s, fixed = TRUE)) {
+      s <- eff_target$decode_text(s)
+    }
+    s
+  }
+
+  raw_name <- if (is.null(name) || length(name) == 0L || is.na(name[1L])) {
+    ""
+  } else {
+    decode_str(as.character(name)[1L])
+  }
+  clean_name <- trimws(gsub("[\\r\\n\\t]+", " ", raw_name, perl = TRUE))
+
+  raw_prefix <- if (is.null(prefix) || length(prefix) == 0L || is.na(prefix[1L])) {
+    ""
+  } else {
+    decode_str(as.character(prefix)[1L])
+  }
+  raw_prefix <- gsub("[\\r\\n\\t]+", " ", raw_prefix, perl = TRUE)
+  clean_prefix <- trimws(raw_prefix)
+
+  if (nzchar(clean_prefix) && nzchar(clean_name)) {
+    prefix_no_lead <- sub("^\\s+", "", raw_prefix, perl = TRUE)
+    if (grepl("[._\\-\\s:/]$", prefix_no_lead, perl = TRUE) ||
+        grepl("^[._\\-:/]", clean_name, perl = TRUE)) {
+      final_name <- paste0(prefix_no_lead, clean_name)
+    } else {
+      final_name <- paste0(clean_prefix, "_", clean_name)
+    }
+  } else if (nzchar(clean_name)) {
+    final_name <- clean_name
+  } else if (nzchar(clean_prefix)) {
+    final_name <- clean_prefix
+  } else {
+    stop(sprintf("jasp_emit_output_column('%s'): `name` must be non-empty.", key), call. = FALSE)
+  }
+  final_name <- trimws(final_name)
+
+  clean_desc <- if (!is.null(description) && length(description) > 0L && !is.na(description[1L])) {
+    d <- trimws(decode_str(as.character(description)[1L]))
+    if (nzchar(d)) d else NULL
+  } else {
+    NULL
+  }
+
+  n_val <- length(values)
+  if (!is.null(row_ids)) {
+    if (length(row_ids) != n_val) {
+      stop(sprintf(
+        "jasp_emit_output_column('%s'): length(row_ids) (%d) != length(values) (%d).",
+        key, length(row_ids), n_val
+      ), call. = FALSE)
+    }
+  } else if (inherits(eff_target, "jasp_dataset") || inherits(eff_target, "jasp_dataset_view")) {
+    base_rows <- eff_target$base_rows
+    view_rows <- eff_target$num_rows
+    has_view_map <- !is.null(eff_target$base_row_path) && !is.null(view_rows) && n_val == view_rows
+    if (!has_view_map) {
+      expected_rows <- if (!is.null(base_rows)) base_rows else view_rows
+      if (!is.null(expected_rows) && n_val != expected_rows) {
+        stop(sprintf(
+          "jasp_emit_output_column('%s'): length(values) (%d) does not match target row count (%d); pass `row_ids` for sparse/filtered outputs.",
+          key, n_val, expected_rows
+        ), call. = FALSE)
+      }
+    }
+  }
+
+  invisible(report$output_column(
+    key         = key,
+    name        = final_name,
+    values      = values,
+    target      = eff_target,
+    column_type = column_type,
+    row_ids     = row_ids,
+    description = clean_desc,
+    ...
+  ))
 }
