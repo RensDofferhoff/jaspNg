@@ -968,3 +968,57 @@ test_that("jasp_decode_artifact_dataset normalizes D11-encoded column names via 
   dec_wrap_opaque <- jasp_decode_artifact_dataset(wrapper_opaque, expected_format = "jasp-lm-d11-v1")
   expect_equal(stats::coef(dec_wrap_opaque$object), stats::coef(fit_orig))
 })
+
+test_that("jasp_max_threads parses JASP_MAX_THREADS and clamps to [1L, logical_cores]", {
+  old_env <- Sys.getenv("JASP_MAX_THREADS", unset = NA_character_)
+  on.exit({
+    if (is.na(old_env)) {
+      Sys.unsetenv("JASP_MAX_THREADS")
+    } else {
+      Sys.setenv(JASP_MAX_THREADS = old_env)
+    }
+  }, add = TRUE)
+
+  detected <- suppressWarnings(as.integer(parallel::detectCores(logical = TRUE)))
+  logical_cores <- if (length(detected) == 1L && !is.na(detected) && detected >= 1L) detected else 1L
+
+  # Unset and empty fall back to logical_cores
+  Sys.unsetenv("JASP_MAX_THREADS")
+  res_unset <- jasp_max_threads()
+  expect_type(res_unset, "integer")
+  expect_length(res_unset, 1L)
+  expect_identical(res_unset, logical_cores)
+
+  Sys.setenv(JASP_MAX_THREADS = "")
+  expect_identical(jasp_max_threads(), logical_cores)
+
+  Sys.setenv(JASP_MAX_THREADS = "   ")
+  expect_identical(jasp_max_threads(), logical_cores)
+
+  # Valid positive integer within [1L, logical_cores]
+  Sys.setenv(JASP_MAX_THREADS = "1")
+  expect_identical(jasp_max_threads(), 1L)
+
+  if (logical_cores >= 2L) {
+    Sys.setenv(JASP_MAX_THREADS = "2")
+    expect_identical(jasp_max_threads(), 2L)
+    Sys.setenv(JASP_MAX_THREADS = " 2 ")
+    expect_identical(jasp_max_threads(), 2L)
+  }
+
+  # Zero, negative, decimal, and garbage fall back to logical_cores
+  for (bad_val in c("0", "-1", "-42", "abc", "2.5", "2abc", "+2")) {
+    Sys.setenv(JASP_MAX_THREADS = bad_val)
+    res_bad <- jasp_max_threads()
+    expect_type(res_bad, "integer")
+    expect_length(res_bad, 1L)
+    expect_identical(res_bad, logical_cores, info = paste("bad_val =", bad_val))
+  }
+
+  # Oversized integer clamps to logical_cores
+  Sys.setenv(JASP_MAX_THREADS = as.character(logical_cores + 100L))
+  expect_identical(jasp_max_threads(), logical_cores)
+
+  Sys.setenv(JASP_MAX_THREADS = "9999999999999999999999")
+  expect_identical(jasp_max_threads(), logical_cores)
+})

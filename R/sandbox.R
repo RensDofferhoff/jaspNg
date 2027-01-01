@@ -1,5 +1,33 @@
 # Sandbox-safe execution guards for external CRAN routines:
-# single-core scoping, leak-free null graphics device, and quiet output capture.
+# in-process thread budgeting, single-core scoping, leak-free null graphics
+# device, and quiet output capture.
+
+#' Resolve the maximum number of in-process worker threads for native backends.
+#'
+#' Reads the `JASP_MAX_THREADS` environment variable; when unset, empty, or not a
+#' positive integer, falls back to `parallel::detectCores(logical = TRUE)` (or
+#' `1L` if detection returns `NA` or `< 1L`). The result is always clamped to
+#' `[1L, logical_cores]`.
+#'
+#' This budget is for in-process native threading (e.g., C++/OpenMP/RcppParallel
+#' samplers) and does NOT relax multi-process guards such as
+#' `jasp_with_sandbox_guards(single_core = TRUE)`.
+#'
+#' @return A scalar integer in `[1L, logical_cores]`.
+#' @export
+jasp_max_threads <- function() {
+  detected <- suppressWarnings(as.integer(parallel::detectCores(logical = TRUE)))
+  logical_cores <- if (length(detected) == 1L && !is.na(detected) && detected >= 1L) detected else 1L
+
+  raw <- trimws(Sys.getenv("JASP_MAX_THREADS", unset = ""))
+  if (!nzchar(raw)) return(logical_cores)
+
+  parsed <- if (grepl("^[0-9]+$", raw)) suppressWarnings(as.integer(raw)) else NA_integer_
+  if (length(parsed) != 1L || is.na(parsed) || parsed < 1L) {
+    return(logical_cores)
+  }
+  as.integer(min(parsed, logical_cores))
+}
 
 #' Evaluate `expr` under sandbox-safe guards for external CRAN calls.
 #'

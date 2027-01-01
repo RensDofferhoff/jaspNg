@@ -14,6 +14,7 @@ Imports:
     grDevices,
     jsonlite,
     nanonext,
+    parallel,
     qs2,
     stats,
     tools,
