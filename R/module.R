@@ -33,16 +33,32 @@ jasp_pkg_ui_dir <- function(pkg_name) {
     link_root <- file.path(tempdir(), "jasp-dev-ui")
     dir.create(link_root, recursive = TRUE, showWarnings = FALSE)
     link_path <- file.path(link_root, pkg_name)
-    if (file.exists(link_path) || nzchar(Sys.readlink(link_path))) {
-      unlink(link_path, recursive = TRUE, force = TRUE)
-    }
-    ok <- tryCatch({
-      if (.Platform$OS.type == "windows") {
-        suppressWarnings(file.symlink(inst_abs, link_path))
-      } else {
-        file.symlink(inst_abs, link_path)
+    if (.Platform$OS.type == "windows") {
+      win_link <- paste0(normalizePath(link_root, winslash = "\\", mustWork = TRUE), "\\", pkg_name)
+      win_target <- normalizePath(inst_abs, winslash = "\\", mustWork = TRUE)
+      if (dir.exists(link_path) || file.exists(link_path) || nzchar(Sys.readlink(link_path))) {
+        # `cmd /c rmdir` (without /S) removes an NTFS junction reparse point WITHOUT touching target contents.
+        suppressWarnings(system2("cmd", c("/c", "rmdir", shQuote(win_link, type = "cmd")), stdout = FALSE, stderr = FALSE))
+        if (dir.exists(link_path) || file.exists(link_path)) {
+          unlink(link_path, recursive = TRUE, force = TRUE)
+        }
       }
-    }, error = function(e) FALSE)
+      rc <- suppressWarnings(system2(
+        "cmd",
+        c("/c", "mklink", "/J", shQuote(win_link, type = "cmd"), shQuote(win_target, type = "cmd")),
+        stdout = FALSE,
+        stderr = FALSE
+      ))
+      ok <- identical(rc, 0L)
+      if (!ok) {
+        ok <- tryCatch(suppressWarnings(file.symlink(inst_abs, link_path)), error = function(e) FALSE)
+      }
+    } else {
+      if (file.exists(link_path) || nzchar(Sys.readlink(link_path))) {
+        unlink(link_path, recursive = TRUE, force = TRUE)
+      }
+      ok <- tryCatch(file.symlink(inst_abs, link_path), error = function(e) FALSE)
+    }
     if (isTRUE(ok) && file.exists(file.path(link_path, "Description.qml"))) {
       return(link_path)
     }
